@@ -1,277 +1,339 @@
 """
-CodeRepairAgent - Executes targeted, concrete code modifications on disk.
-Applies deterministic AST/regex repairs and LLM-assisted patches (OpenAI / Gemini).
+CodeRepairAgent - Safe deterministic ruff fixes + multi-file LLM diff patching
+with AST syntax and sandbox test-regression rollback gates.
 """
 
+from __future__ import annotations
+
+import ast
+import logging
 import os
 import re
-import logging
+import shutil
 import subprocess
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
+from rift.events import emit_event
+from rift.llm import PatchEdit, generate_llm_patches
+from rift.sandbox import get_sandbox_driver
 from rift.state import AgentState
 
 logger = logging.getLogger("rift.agents.fixer")
 
 
-def _run_cmd(cmd: List[str], cwd: Path) -> subprocess.CompletedProcess:
+def _run_git(cmd: List[str], cwd: Path) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
 
 
-def repair_unused_import(file_path: Path, line_no: int, error_msg: str) -> bool:
-    """Deterministically remove unused import line or name from file."""
+def _safe_repo_target(repo_root: Path, rel_path: str) -> Optional[Path]:
+    """Resolve rel_path strictly inside repo_root to prevent path traversal."""
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-
-        if 1 <= line_no <= len(lines):
-            target_line = lines[line_no - 1]
-            m = re.search(r"'(?P<name>\w+)'", error_msg)
-            ident = m.group("name") if m else None
-
-            # If simple single import e.g. 'import os', remove the line
-            if re.match(r'^\s*import\s+\w+\s*$', target_line) or not ident:
-                del lines[line_no - 1]
-            else:
-                # If from x import a, b where only b is unused
-                cleaned = re.sub(rf'\b{ident}\b\s*,?\s*', '', target_line)
-                cleaned = re.sub(r',\s*$', '', cleaned.strip()) + '\n'
-                if cleaned.strip().endswith('import') or cleaned.strip() == '':
-                    del lines[line_no - 1]
-                else:
-                    lines[line_no - 1] = cleaned
-
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.writelines(lines)
-            return True
-    except Exception as e:
-        logger.error(f"Failed to repair unused import in {file_path}:{line_no}: {e}")
-    return False
+        root_resolved = repo_root.resolve()
+        candidate = (root_resolved / rel_path).resolve()
+        if candidate.is_relative_to(root_resolved) and candidate != root_resolved:
+            return candidate
+    except Exception:
+        pass
+    return None
 
 
-def repair_missing_colon(file_path: Path, line_no: int) -> bool:
-    """Deterministically add missing colon to header statement (def, class, if, for, while, etc.)."""
+def apply_patch_edits(repo_root: Path, edits: List[PatchEdit]) -> Tuple[bool, List[Path], str]:
+    """
+    Apply exact SEARCH/REPLACE edits atomically across one or more files.
+    Rejects non-unique or missing search blocks without leaving partial writes.
+    """
+    if not edits:
+        return False, [], "No patch edits provided"
+
+    snapshots: Dict[Path, bytes] = {}
+    pending_content: Dict[Path, str] = {}
+
+    for edit in edits:
+        target = _safe_repo_target(repo_root, edit.file)
+        if target is None or not target.exists():
+            return False, [], f"Target file not found or outside repo: {edit.file}"
+
+        if target not in snapshots:
+            raw_bytes = target.read_bytes()
+            snapshots[target] = raw_bytes
+            pending_content[target] = raw_bytes.decode("utf-8", errors="replace")
+
+        current_text = pending_content[target]
+        occurrences = current_text.count(edit.search)
+        if occurrences != 1:
+            return (
+                False,
+                [],
+                f"Search block matched {occurrences} times in {edit.file} (expected 1)",
+            )
+        pending_content[target] = current_text.replace(edit.search, edit.replace, 1)
+
+    written: List[Path] = []
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-
-        if 1 <= line_no <= len(lines):
-            line = lines[line_no - 1].rstrip("\r\n")
-            if not line.strip().endswith(":"):
-                if "#" in line:
-                    code_part, comment_part = line.split("#", 1)
-                    lines[line_no - 1] = f"{code_part.rstrip()}:  #{comment_part}\n"
-                else:
-                    lines[line_no - 1] = f"{line.rstrip()}:\n"
-
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.writelines(lines)
-                return True
-    except Exception as e:
-        logger.error(f"Failed to repair missing colon in {file_path}:{line_no}: {e}")
-    return False
+        for path, new_text in pending_content.items():
+            path.write_text(new_text, encoding="utf-8")
+            written.append(path)
+        return True, written, ""
+    except Exception as exc:
+        for path, orig in snapshots.items():
+            path.write_bytes(orig)
+        return False, [], str(exc)
 
 
-def repair_assignment_in_condition(file_path: Path, line_no: int) -> bool:
-    """Deterministically replace assignment '=' with equality '==' in conditional statements."""
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
+def apply_unified_diff(repo_root: Path, diff_text: str) -> Tuple[bool, List[Path], str]:
+    """Validate and apply a unified diff cleanly with `git apply --check`."""
+    if not diff_text or not diff_text.strip():
+        return False, [], "Empty diff"
 
-        if 1 <= line_no <= len(lines):
-            line = lines[line_no - 1]
-            # Match condition headers e.g. if item["stock"] = 0: or while x = 1:
-            if re.search(r'^\s*(?:if|elif|while)\b', line):
-                # Replace single '=' not preceded or followed by =, !, <, >
-                repaired = re.sub(r'(?<![=!<>])=(?![=>])', '==', line)
-                if repaired != line:
-                    lines[line_no - 1] = repaired
-                    with open(file_path, "w", encoding="utf-8") as f:
-                        f.writelines(lines)
-                    logger.info(f"Repaired assignment in condition {file_path}:{line_no}: {repaired.strip()}")
-                    return True
-    except Exception as e:
-        logger.error(f"Failed to repair assignment in condition {file_path}:{line_no}: {e}")
-    return False
+    check = subprocess.run(
+        ["git", "apply", "--check", "--whitespace=nowarn", "-"],
+        cwd=repo_root,
+        input=diff_text,
+        capture_output=True,
+        text=True,
+    )
+    if check.returncode != 0:
+        return False, [], f"git apply --check failed: {check.stderr or check.stdout}"
 
+    applied = subprocess.run(
+        ["git", "apply", "--whitespace=nowarn", "-"],
+        cwd=repo_root,
+        input=diff_text,
+        capture_output=True,
+        text=True,
+    )
+    if applied.returncode != 0:
+        return False, [], f"git apply failed: {applied.stderr or applied.stdout}"
 
-def repair_zero_division(file_path: Path, line_no: int) -> bool:
-    """Deterministically replace division by literal zero with safe division."""
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
+    touched: List[Path] = []
+    for m in re.finditer(r"^\+\+\+\s+(?:b/)?([^\s\t]+)", diff_text, re.MULTILINE):
+        rel = m.group(1).strip()
+        if rel == "/dev/null":
+            continue
+        target = _safe_repo_target(repo_root, rel)
+        if target and target.exists() and target not in touched:
+            touched.append(target)
 
-        if 1 <= line_no <= len(lines):
-            line = lines[line_no - 1]
-            repaired = re.sub(r'(?<=[/%])\s*0(?![0-9.])', ' 1', line)
-            if repaired != line:
-                lines[line_no - 1] = repaired
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.writelines(lines)
-                logger.info(f"Repaired zero division in {file_path}:{line_no}: {repaired.strip()}")
-                return True
-    except Exception as e:
-        logger.error(f"Failed to repair zero division in {file_path}:{line_no}: {e}")
-    return False
+    return True, touched, ""
 
 
-def repair_indentation(file_path: Path, line_no: int) -> bool:
-    """Deterministically fix indentation to standard 4-space indent."""
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-
-        if 1 <= line_no <= len(lines):
-            target = lines[line_no - 1]
-            stripped = target.lstrip()
-            lines[line_no - 1] = f"    {stripped}"
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.writelines(lines)
-            return True
-    except Exception as e:
-        logger.error(f"Failed to repair indentation in {file_path}:{line_no}: {e}")
-    return False
+def _validate_python_syntax(paths: List[Path]) -> Tuple[bool, str]:
+    """Verify every modified .py file compiles cleanly with ast.parse."""
+    for p in paths:
+        if p.suffix != ".py" or not p.exists():
+            continue
+        try:
+            source = p.read_text(encoding="utf-8", errors="replace")
+            ast.parse(source, filename=str(p))
+        except SyntaxError as exc:
+            return False, f"SyntaxError in {p.name}:{exc.lineno}: {exc.msg}"
+    return True, ""
 
 
-def call_llm_fixer(
-    file_path: Path,
-    line_no: int,
-    bug_type: str,
-    error_msg: str,
-    openai_key: str = "",
-    gemini_key: str = ""
-) -> bool:
-    """Apply LLM patch using modern Google Gemini or OpenAI v1.0+."""
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
+def _count_pytest_failures(output: str) -> Optional[int]:
+    """Extract failed + error test count from pytest summary output."""
+    if not output:
+        return None
+    failed = 0
+    found = False
+    for pat in (r"(\d+)\s+failed", r"(\d+)\s+error"):
+        m = re.search(pat, output)
+        if m:
+            failed += int(m.group(1))
+            found = True
+    if found:
+        return failed
+    if re.search(r"\d+\s+passed", output) and "FAILED" not in output:
+        return 0
+    return None
 
-        start = max(0, line_no - 6)
-        end = min(len(lines), line_no + 5)
-        context_lines = "".join(lines[start:end])
 
-        prompt = (
-            f"Fix this Python {bug_type} bug at line {line_no}.\n"
-            f"Error message: {error_msg}\n"
-            f"Context around line {line_no}:\n```python\n{context_lines}\n```\n"
-            f"Return ONLY the single replacement line for line {line_no}, no markdown formatting or commentary."
-        )
+def _run_ruff_safe_fix(
+    repo_root: Path,
+    target_files: List[str],
+    sandbox_dir: Optional[Path],
+    driver_name: str,
+) -> Tuple[bool, List[Path]]:
+    """Run vetted `ruff check --fix` for safe unused-import/import-sort rules only."""
+    bin_dir = "Scripts" if os.name == "nt" else "bin"
+    has_ruff = bool(
+        (sandbox_dir and (sandbox_dir / "venv" / bin_dir / "ruff").exists())
+        or shutil.which("ruff")
+    )
+    if not has_ruff or not target_files:
+        return False, []
 
-        replacement = None
+    unique_files = sorted(set(target_files))
+    snapshots: Dict[Path, bytes] = {}
+    for rel in unique_files:
+        target = _safe_repo_target(repo_root, rel)
+        if target and target.exists():
+            snapshots[target] = target.read_bytes()
 
-        # 1. Try Google Gemini if key available
-        active_gemini = gemini_key or os.environ.get("GEMINI_API_KEY", "").strip()
-        if active_gemini:
-            for model_name in ["gemini-1.5-flash", "gemini-2.0-flash", "gemini-1.5-pro"]:
-                try:
-                    import google.generativeai as genai
-                    genai.configure(api_key=active_gemini)
-                    model = genai.GenerativeModel(model_name)
-                    resp = model.generate_content(prompt)
-                    if resp and resp.text:
-                        candidate = resp.text.strip().replace("```python", "").replace("```", "").strip()
-                        if candidate:
-                            replacement = candidate
-                            break
-                except Exception as e:
-                    logger.warning(f"Gemini model {model_name} fix attempt failed: {e}")
+    if not snapshots:
+        return False, []
 
-        # 2. Try OpenAI v1.0+ if key available
-        active_openai = openai_key or os.environ.get("OPENAI_API_KEY", "").strip()
-        if not replacement and active_openai:
-            try:
-                from openai import OpenAI
-                client = OpenAI(api_key=active_openai)
-                resp = client.chat.completions.create(
-                    model="gpt-4o-mini",
-                    messages=[{"role": "user", "content": prompt}],
-                    max_tokens=100,
-                    temperature=0.1
-                )
-                candidate = resp.choices[0].message.content.strip().replace("```python", "").replace("```", "").strip()
-                if candidate:
-                    replacement = candidate
-            except Exception as e:
-                logger.warning(f"OpenAI fix attempt failed: {e}")
+    driver = get_sandbox_driver(driver_name)
+    effective_sandbox = sandbox_dir or (repo_root.parent / "sandbox")
+    cmd = ["ruff", "check", "--fix", "--select", "F401,I001", *unique_files]
+    driver.run_command(cmd, workspace=repo_root, sandbox_dir=effective_sandbox, timeout=60)
 
-        if replacement and 1 <= line_no <= len(lines):
-            lines[line_no - 1] = replacement if replacement.endswith("\n") else replacement + "\n"
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.writelines(lines)
-            return True
+    modified: List[Path] = []
+    for path, orig in snapshots.items():
+        if path.exists() and path.read_bytes() != orig:
+            modified.append(path)
 
-    except Exception as e:
-        logger.error(f"LLM fix failed: {e}")
+    if not modified:
+        return False, []
 
-    return False
+    syntax_ok, _ = _validate_python_syntax(modified)
+    if not syntax_ok:
+        for path, orig in snapshots.items():
+            path.write_bytes(orig)
+        return False, []
+
+    return True, modified
+
+
+def _snapshot_files(paths: List[Path]) -> Dict[Path, bytes]:
+    return {p: p.read_bytes() for p in paths if p.exists()}
+
+
+def _restore_snapshots(snapshots: Dict[Path, bytes]) -> None:
+    for path, content in snapshots.items():
+        path.write_bytes(content)
 
 
 def code_repair_agent(state: AgentState) -> Dict[str, Any]:
-    """Agent node that applies actual code modifications to files and commits with [AI-AGENT]."""
-    logger.info("--- [CodeRepairAgent] Executing code repairs ---")
+    """
+    Agent node that applies deterministic ruff fixes and LLM-generated multi-file
+    patches with AST syntax + sandbox regression rollback gates.
+    """
+    logger.info("--- [CodeRepairAgent] Executing safe diff-based repairs ---")
 
     clone_path = Path(state["clone_path"])
     raw_errors = state.get("detected_errors", [])
-    # Sort errors descending by line number so edits do not offset earlier lines in same file
-    errors = sorted(raw_errors, key=lambda e: (e.get('file', ''), -e.get('line', 0)))
+    ci_plan = state.get("ci_plan") or {}
+    driver_name = state.get("sandbox_driver") or os.environ.get("SANDBOX_DRIVER") or "local_venv"
+    sandbox_dir = Path(state["sandbox_dir"]) if state.get("sandbox_dir") else None
+    iteration = state.get("current_iteration", 1)
 
-    # Use map keyed by (file, line_number, bug_type) to prevent duplicate rows across iterations
+    openai_key = state.get("openai_key") or os.environ.get("OPENAI_API_KEY", "")
+    gemini_key = state.get("gemini_key") or os.environ.get("GEMINI_API_KEY", "")
+
     fixes_map: Dict[str, Dict[str, Any]] = {}
     for existing in state.get("fixes_applied", []):
         key = f"{existing.get('file')}:{existing.get('line_number')}:{existing.get('bug_type')}"
         fixes_map[key] = existing
 
-    openai_key = state.get("openai_key") or os.environ.get("OPENAI_API_KEY", "")
-    gemini_key = state.get("gemini_key") or os.environ.get("GEMINI_API_KEY", "")
-    iteration = state.get("current_iteration", 1)
-
+    verified_modified_paths: Set[Path] = set()
     new_fixes_count = 0
 
-    for err in errors:
-        rel_file = err["file"]
-        full_path = clone_path / rel_file
-        if not full_path.exists():
+    # 1. Deterministic safe lint auto-fixes via `ruff` for LINTING items
+    lint_errors = [e for e in raw_errors if e.get("bug_type") == "LINTING"]
+    lint_fixed_files: Set[str] = set()
+    if lint_errors:
+        lint_targets = [str(e["file"]) for e in lint_errors if e.get("file")]
+        ruff_changed, ruff_paths = _run_ruff_safe_fix(
+            clone_path, lint_targets, sandbox_dir, driver_name
+        )
+        if ruff_changed:
+            verified_modified_paths.update(ruff_paths)
+            for p in ruff_paths:
+                lint_fixed_files.add(str(p.relative_to(clone_path)).replace("\\", "/"))
+
+    # Baseline failure count for optional regression rollback gate
+    baseline_failures = _count_pytest_failures(state.get("raw_test_output", ""))
+
+    # 2. Process all detected issues
+    for err in raw_errors:
+        rel_file = str(err.get("file") or "").replace("\\", "/")
+        target_path = _safe_repo_target(clone_path, rel_file)
+        if target_path is None or not target_path.exists():
             continue
 
-        line_no = err["line"]
-        btype = err["bug_type"]
-        msg = err["message"]
-        fix_action = err["fix_action"]
-        expected_str = err["expected_dashboard_output"]
+        line_no = int(err.get("line") or 1)
+        btype = str(err.get("bug_type") or "LOGIC")
+        fix_action = str(err.get("fix_action") or "apply repair")
+        expected_str = str(err.get("expected_dashboard_output") or "")
         key = f"{rel_file}:{line_no}:{btype}"
 
-        # If already successfully fixed in a previous iteration, skip
-        if key in fixes_map and fixes_map[key].get("status") == "Fixed":
-            continue
+        status_flag = "Failed"
 
-        success = False
+        if btype == "LINTING" and rel_file in lint_fixed_files:
+            status_flag = "Fixed"
+            new_fixes_count += 1
+        elif openai_key or gemini_key:
+            edits, unified_diff = generate_llm_patches(
+                err, clone_path, openai_key=openai_key, gemini_key=gemini_key
+            )
 
-        # Attempt deterministic repair based on bug type and action
-        if btype == "LINTING" and "import" in fix_action.lower():
-            success = repair_unused_import(full_path, line_no, msg)
-        elif btype == "SYNTAX":
-            if "assignment" in fix_action.lower() or "cannot assign" in msg.lower() or "==" in fix_action:
-                success = repair_assignment_in_condition(full_path, line_no)
-            if not success and ("colon" in fix_action.lower() or "colon" in msg.lower()):
-                success = repair_missing_colon(full_path, line_no)
-            if not success:
-                # Try assignment in condition first for general syntax errors
-                success = repair_assignment_in_condition(full_path, line_no)
-            if not success:
-                success = repair_missing_colon(full_path, line_no)
-        elif btype == "INDENTATION":
-            success = repair_indentation(full_path, line_no)
-        elif btype == "LOGIC" and ("zero" in fix_action.lower() or "zerodivision" in msg.lower()):
-            success = repair_zero_division(full_path, line_no)
+            # Snapshot candidate files before applying patch
+            candidate_paths = [target_path]
+            for ed in edits:
+                edit_target = _safe_repo_target(clone_path, ed.file)
+                if edit_target and edit_target not in candidate_paths:
+                    candidate_paths.append(edit_target)
+            if unified_diff:
+                for m in re.finditer(r"^\+\+\+\s+(?:b/)?([^\s\t]+)", unified_diff, re.MULTILINE):
+                    diff_target = _safe_repo_target(clone_path, m.group(1).strip())
+                    if diff_target and diff_target not in candidate_paths:
+                        candidate_paths.append(diff_target)
 
-        # Fallback to LLM if deterministic fix not applicable or failed
-        if not success and (openai_key or gemini_key):
-            success = call_llm_fixer(full_path, line_no, btype, msg, openai_key, gemini_key)
+            pre_snapshots = _snapshot_files(candidate_paths)
+            applied_ok = False
+            touched_paths: List[Path] = []
+            apply_err = ""
 
-        status_flag = "Fixed" if success else "Failed"
+            if edits:
+                applied_ok, touched_paths, apply_err = apply_patch_edits(clone_path, edits)
+            elif unified_diff:
+                applied_ok, touched_paths, apply_err = apply_unified_diff(clone_path, unified_diff)
+
+            if applied_ok and touched_paths:
+                syntax_ok, syntax_err = _validate_python_syntax(touched_paths)
+                if not syntax_ok:
+                    logger.warning(f"Rolling back patch due to syntax error: {syntax_err}")
+                    _restore_snapshots(pre_snapshots)
+                    status_flag = "Rejected (Syntax Regression)"
+                else:
+                    # Regression test check when targeted test file & baseline are available
+                    regressed = False
+                    if (
+                        baseline_failures is not None
+                        and sandbox_dir is not None
+                        and err.get("test_file")
+                        and _safe_repo_target(clone_path, str(err["test_file"])) is not None
+                    ):
+                        driver = get_sandbox_driver(driver_name)
+                        base_cmd = list(ci_plan.get("test_command") or ["pytest", "--tb=short", "-v"])
+                        test_cmd = (
+                            [base_cmd[0], str(err["test_file"]), "--tb=short", "-q"]
+                            if base_cmd[0] == "pytest"
+                            else base_cmd
+                        )
+                        check_res = driver.run_command(
+                            test_cmd, workspace=clone_path, sandbox_dir=sandbox_dir, timeout=60
+                        )
+                        after_failures = _count_pytest_failures(
+                            (check_res.stdout or "") + "\n" + (check_res.stderr or "")
+                        )
+                        if after_failures is not None and after_failures > baseline_failures:
+                            regressed = True
+
+                    if regressed:
+                        logger.warning(f"Rolling back patch for {rel_file}:{line_no} (test regression)")
+                        _restore_snapshots(pre_snapshots)
+                        status_flag = "Rejected (Test Regression)"
+                    else:
+                        verified_modified_paths.update(touched_paths)
+                        status_flag = "Fixed"
+                        new_fixes_count += 1
+            elif apply_err:
+                logger.warning(f"Patch not applied for {rel_file}:{line_no}: {apply_err}")
+
         commit_msg = f"[AI-AGENT] Fix {btype} error in {rel_file} line {line_no}"
-
         fixes_map[key] = {
             "file": rel_file,
             "bug_type": btype,
@@ -279,22 +341,38 @@ def code_repair_agent(state: AgentState) -> Dict[str, Any]:
             "commit_message": commit_msg,
             "status": status_flag,
             "fix": fix_action,
-            "expected_dashboard_output": expected_str
+            "expected_dashboard_output": expected_str,
         }
-        if success:
-            new_fixes_count += 1
 
-    # Stage and commit changes with the mandatory [AI-AGENT] prefix
-    _run_cmd(["git", "add", "."], cwd=clone_path)
-    diff_check = _run_cmd(["git", "diff", "--staged", "--name-only"], cwd=clone_path)
-
-    if diff_check.stdout.strip():
-        commit_title = f"[AI-AGENT] Applied {new_fixes_count} fixes in iteration {iteration}"
-        _run_cmd(["git", "commit", "-m", commit_title], cwd=clone_path)
-        logger.info(f"Committed changes: {commit_title}")
+    # 3. Stage ONLY verified modified paths (never `git add .`)
+    if verified_modified_paths:
+        rel_staged = [
+            str(p.relative_to(clone_path)).replace("\\", "/")
+            for p in sorted(verified_modified_paths)
+            if p.exists()
+        ]
+        if rel_staged:
+            _run_git(["git", "add", "--", *rel_staged], cwd=clone_path)
+            diff_check = _run_git(["git", "diff", "--staged", "--name-only"], cwd=clone_path)
+            if diff_check.stdout.strip():
+                commit_title = f"[AI-AGENT] Applied {new_fixes_count} verified fixes in iteration {iteration}"
+                commit_res = _run_git(["git", "commit", "-m", commit_title], cwd=clone_path)
+                if commit_res.returncode == 0:
+                    logger.info(f"Committed changes: {commit_title}")
+                else:
+                    logger.warning(f"Git commit failed: {commit_res.stderr or commit_res.stdout}")
+            else:
+                logger.info("No staged diff changes to commit in this iteration.")
     else:
-        logger.info("No modifications detected to commit in this iteration.")
+        logger.info("No verified modifications to commit in this iteration.")
+
+    emit_event(
+        "PATCH_APPLIED",
+        state=state,
+        iteration=iteration,
+        fixes_count=new_fixes_count,
+    )
 
     return {
-        "fixes_applied": list(fixes_map.values())
+        "fixes_applied": list(fixes_map.values()),
     }

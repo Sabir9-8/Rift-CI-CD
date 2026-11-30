@@ -4,13 +4,16 @@
 langgraph>=0.0.20
 langchain-core>=0.1.0
 
-# LLM Providers (OpenAI & Free Google Gemini)
+# LLM Providers (Modern Google GenAI SDK & OpenAI v1+)
 openai>=1.0.0
-google-generativeai>=0.3.0
+google-genai>=1.0.0
 
 # GitHub Integration
 PyGithub>=2.0.0
 requests>=2.28.0
+
+# CI & Manifest Parsing
+PyYAML>=6.0
 
 # Testing (Test Runner & Discovery)
 pytest>=7.0.0
@@ -23,4 +26,3 @@ mypy>=1.0.0
 
 # Utilities & Type Hints
 typing-extensions>=4.0.0
-
