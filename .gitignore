@@ -136,6 +136,9 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
+!.env.example
+!**/.env.example
 .envrc
 .venv
 env/
@@ -217,3 +220,10 @@ sabir_debug/
 New Folder/
 .indent_test.py
 .test_error_fiesta.py
+results.json
+runs/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db

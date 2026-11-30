@@ -1,10 +1,35 @@
 # Dependencies
 node_modules
-package-lock.json
+**/node_modules
+
+# Python environments & caches
+.venv
+venv
+env
+__pycache__
+*.pyc
+*.pyo
+
+# Secrets & local artifacts (allow .env.example templates)
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+results.json
+runs
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
 
 # Build outputs
 dist
 build
+frontend/dist
 
 # Git
 .git
@@ -21,6 +46,8 @@ build
 Thumbs.db
 
 # Test files
+tests
+backend/tests
 *.test.js
 *.test.ts
 *.spec.js
@@ -31,9 +58,9 @@ coverage
 # Documentation
 README.md
 DEPLOY.md
+TODO.md
 
 # Debug
 sabir_debug
 .indent_test.py
 .test_error_fiesta.py
-
