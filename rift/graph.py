@@ -3,10 +3,10 @@ LangGraph Multi-Agent StateGraph Workflow for Autonomous CI/CD Healing.
 """
 
 import logging
-from typing import Dict, Any, Literal
+from typing import Dict, Any, Literal, cast
 
 try:
-    from langgraph.graph import StateGraph, END
+    from langgraph.graph import StateGraph, END  # type: ignore[import-not-found]
     LANGGRAPH_AVAILABLE = True
 except ImportError:
     LANGGRAPH_AVAILABLE = False
@@ -80,29 +80,29 @@ class FallbackHealingWorkflow:
     """State-machine fallback maintaining identical multi-agent semantics if LangGraph is missing."""
 
     def invoke(self, initial_state: AgentState) -> Dict[str, Any]:
-        state = dict(initial_state)
+        state: AgentState = cast(AgentState, dict(initial_state))
 
         # 1. Analyze repo
         step1 = repo_analyzer_agent(state)
-        state.update(step1)
+        state.update(cast(AgentState, step1))
 
         # 2. Iterative loop
         while True:
             test_res = test_runner_agent(state)
-            state.update(test_res)
+            state.update(cast(AgentState, test_res))
 
             decision = evaluate_healing_condition(state)
             if decision == "publish":
                 break
 
             class_res = failure_classifier_agent(state)
-            state.update(class_res)
+            state.update(cast(AgentState, class_res))
 
             fix_res = code_repair_agent(state)
-            state.update(fix_res)
+            state.update(cast(AgentState, fix_res))
 
         # 3. Publish git & write results.json
         pub_res = git_publish_agent(state)
-        state.update(pub_res)
+        state.update(cast(AgentState, pub_res))
 
-        return state
+        return cast(Dict[str, Any], state)
