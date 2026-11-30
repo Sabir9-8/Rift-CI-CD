@@ -1,18 +1,20 @@
 """
-Rift Agent - AI-powered bug detection and fixing tool.
+Rift Agent - Autonomous Multi-Agent CI/CD Remediation Package.
 """
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __author__ = "Rift Team"
 
-from rift.agent import RiftAgent, FixResult
+from rift.ci_parser import parse_ci_plan
 from rift.config import RiftConfig
+from rift.graph import create_healing_graph
+from rift.sandbox import get_sandbox_driver
 from rift import utils
 
 __all__ = [
-    "RiftAgent", 
-    "FixResult", 
     "RiftConfig",
+    "create_healing_graph",
+    "get_sandbox_driver",
+    "parse_ci_plan",
     "utils",
 ]
-
