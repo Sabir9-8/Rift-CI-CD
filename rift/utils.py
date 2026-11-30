@@ -3,10 +3,12 @@ Utility functions for Rift Agent.
 """
 
 import re
+import time
+import base64
 import shutil
 import subprocess
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 
 def extract_file_from_error(error_line: str) -> Optional[str]:
@@ -179,7 +181,7 @@ def validate_github_token(token: str) -> bool:
         True if valid, False otherwise.
     """
     try:
-        from github import Github
+        from github import Github  # type: ignore[import-not-found]
         g = Github(token)
         # Try to get user info
         g.get_user()
@@ -241,78 +243,75 @@ def check_gh_authenticated() -> bool:
         return False
 
 
+def build_github_auth_git_args(token: str) -> List[str]:
+    """Build ephemeral git `-c http.extraheader` args without storing tokens in .git/config."""
+    if not token:
+        return []
+    encoded = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+    return ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {encoded}"]
+
+
+def check_push_permission(repo_url: str, token: str) -> Tuple[bool, Optional[str]]:
+    """Check whether token has direct push access and return upstream default_branch."""
+    if not token or "github.com" not in repo_url:
+        return False, None
+    info = get_repo_info(repo_url)
+    if not info["owner"] or not info["repo"]:
+        return False, None
+    try:
+        from github import Github  # type: ignore[import-not-found]
+
+        g = Github(token, timeout=20)
+        repo = g.get_repo(f"{info['owner']}/{info['repo']}")
+        default_branch = getattr(repo, "default_branch", None) or "main"
+        perms = getattr(repo, "permissions", None)
+        can_push = bool(getattr(perms, "push", False) or getattr(perms, "admin", False))
+        return can_push, default_branch
+    except Exception:
+        return False, None
+
+
 def create_pr_with_gh(
     repo_url: str,
     branch_name: str,
     title: str,
     body: str,
-    base_branch: str = "main"
+    base_branch: str = "main",
+    head_owner: Optional[str] = None,
+    draft: bool = False,
 ) -> Optional[int]:
     """
-    Create a pull request using GitHub CLI (gh).
-    
-    Args:
-        repo_url: GitHub repository URL.
-        branch_name: Name of the branch with changes.
-        title: PR title.
-        body: PR body/description.
-        base_branch: Base branch to merge into (default: main).
-        
-    Returns:
-        PR number if successful, None otherwise.
+    Create a pull request using GitHub CLI (gh) without shell quote corruption.
     """
-    if not check_gh_available():
-        print("gh CLI not available")
+    if not check_gh_available() or not check_gh_authenticated():
         return None
-    
-    if not check_gh_authenticated():
-        print("gh CLI not authenticated")
-        return None
-    
+
     try:
-        # Parse repo for gh command
-        # gh pr create --repo owner/repo --head branch --base base --title "title" --body "body"
-        match = re.search(r'github\.com[/:]([^/]+)/([^/.]+)', repo_url)
-        if not match:
-            print(f"Could not parse repo URL: {repo_url}")
+        info = get_repo_info(repo_url)
+        if not info["owner"] or not info["repo"]:
             return None
-        
-        owner = match.group(1)
-        repo = match.group(2).replace('.git', '')
-        repo_full = f"{owner}/{repo}"
-        
-        # Escape quotes in body for shell
-        escaped_body = body.replace('"', '\\"')
-        escaped_title = title.replace('"', '\\"')
-        
-        result = subprocess.run(
-            [
-                "gh", "pr", "create",
-                "--repo", repo_full,
-                "--head", branch_name,
-                "--base", base_branch,
-                "--title", escaped_title,
-                "--body", escaped_body,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        
+        repo_full = f"{info['owner']}/{info['repo']}"
+        head_ref = f"{head_owner}:{branch_name}" if head_owner else branch_name
+
+        cmd = [
+            "gh", "pr", "create",
+            "--repo", repo_full,
+            "--head", head_ref,
+            "--base", base_branch,
+            "--title", title,
+            "--body", body,
+        ]
+        if draft:
+            cmd.append("--draft")
+
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         if result.returncode == 0:
-            # Extract PR number from output
-            # Output format: https://github.com/owner/repo/pull/123
-            pr_match = re.search(r'/pull/(\d+)', result.stdout)
+            pr_match = re.search(r"/pull/(\d+)", result.stdout)
             if pr_match:
-                pr_number = int(pr_match.group(1))
-                print(f"Successfully created PR #{pr_number}")
-                return pr_number
-            print(f"PR created but couldn't extract number. Output: {result.stdout}")
-            return 1  # Return 1 to indicate success even without number
-        else:
-            print(f"gh pr create failed: {result.stderr}")
-            return None
-            
+                return int(pr_match.group(1))
+            return 1
+        print(f"gh pr create failed: {result.stderr}")
+        return None
     except subprocess.TimeoutExpired:
         print("gh pr create timed out")
         return None
@@ -321,60 +320,65 @@ def create_pr_with_gh(
         return None
 
 
-def fork_repo(repo_url: str, token: str) -> Optional[str]:
+def fork_repo(repo_url: str, token: str, max_wait_seconds: int = 30) -> Optional[str]:
     """
-    Fork a repository using GitHub API.
-    
-    Args:
-        repo_url: GitHub repository URL to fork.
-        token: GitHub token with appropriate permissions.
-        
-    Returns:
-        URL of the forked repository if successful, None otherwise.
+    Fork repository only when push access is absent, wait with exponential backoff,
+    and sync fork's default branch with upstream before returning its clean HTTPS URL.
     """
-    import requests
-    
-    # Extract owner and repo from URL
-    match = re.search(r'github\.com[/:]([^/]+)/([^/.]+)', repo_url)
-    if not match:
-        print(f"Could not parse repo URL: {repo_url}")
+    info = get_repo_info(repo_url)
+    owner, repo_name = info["owner"], info["repo"]
+    if not owner or not repo_name:
         return None
-    
-    owner = match.group(1)
-    repo_name = match.group(2).replace('.git', '')
-    
-    # Check if we already have a fork of this repo
+
     try:
-        from github import Github
-        g = Github(token)
+        from github import Github  # type: ignore[import-not-found]
+
+        g = Github(token, timeout=25)
         user = g.get_user()
-        
-        # Try to get the user's fork
+        original_repo = g.get_repo(f"{owner}/{repo_name}")
+        perms = getattr(original_repo, "permissions", None)
+        if owner.lower() == user.login.lower() or getattr(perms, "push", False) or getattr(perms, "admin", False):
+            return None
+
+        user_fork = None
         try:
-            fork = g.get_repo(f"{owner}/{repo_name}")
-            # Check if this is already a fork owned by the user
-            if fork.fork:
-                # It's already forked
-                user_fork = g.get_repo(f"{user.login}/{repo_name}")
-                print(f"Already forked: {user_fork.clone_url}")
-                return user_fork.clone_url
+            candidate = g.get_repo(f"{user.login}/{repo_name}")
+            if getattr(candidate, "fork", False):
+                user_fork = candidate
+        except Exception:
+            user_fork = None
+
+        if user_fork is None:
+            original_repo.create_fork()
+            waited = 0.0
+            delay = 1.0
+            while waited < max_wait_seconds:
+                time.sleep(delay)
+                waited += delay
+                try:
+                    candidate = g.get_repo(f"{user.login}/{repo_name}")
+                    if getattr(candidate, "default_branch", None):
+                        user_fork = candidate
+                        break
+                except Exception:
+                    pass
+                delay = min(delay * 2.0, max(1.0, max_wait_seconds - waited))
+
+        if user_fork is None:
+            return None
+
+        # Best-effort upstream sync so fixes branch off fresh upstream history
+        try:
+            default_branch = getattr(original_repo, "default_branch", None) or "main"
+            user_fork._requester.requestJsonAndCheck(
+                "POST",
+                f"/repos/{user.login}/{repo_name}/merge-upstream",
+                input={"branch": default_branch},
+            )
         except Exception:
             pass
-        
-        # Fork the repo
-        print(f"Forking {owner}/{repo_name}...")
-        original_repo = g.get_repo(f"{owner}/{repo_name}")
-        original_repo.create_fork()
-        
-        # Wait a bit for fork to be created
-        import time
-        time.sleep(3)
-        
-        # Get the forked repo
-        user_fork = g.get_repo(f"{user.login}/{repo_name}")
-        print(f"Fork created: {user_fork.clone_url}")
+
         return user_fork.clone_url
-        
     except Exception as e:
         print(f"Error forking repo: {e}")
         return None
