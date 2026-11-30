@@ -1,45 +1,122 @@
-import React, { createContext, useContext, useState, useCallback, useRef } from 'react'
+import React, { useState, useCallback, useRef, useEffect } from 'react'
 import axios from 'axios'
+import { AgentContext } from './useAgent'
 
-const AgentContext = createContext(null)
-
-export const useAgent = () => {
-  const context = useContext(AgentContext)
-  if (!context) {
-    throw new Error('useAgent must be used within an AgentProvider')
-  }
-  return context
-}
+// Empty baseURL uses Vite dev proxy (/api) in dev and same-origin in Docker;
+// Render Static Site passes VITE_API_URL at build time.
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')
 
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:3002',
-  timeout: 600000,
-  headers: { 'Content-Type': 'application/json' }
+  baseURL: API_BASE,
+  timeout: 30000,
+  headers: { 'Content-Type': 'application/json' },
 })
 
-api.interceptors.response.use(
-  response => response,
-  error => {
-    if (error.code === 'ECONNABORTED') console.error('Request timeout')
-    return Promise.reject(error)
+const TERMINAL_EVENT_TYPES = new Set(['RUN_COMPLETED', 'RUN_FAILED', 'RUN_CANCELLED'])
+
+function readStoredApiKey() {
+  try {
+    return window.sessionStorage.getItem('rift_api_key') || ''
+  } catch {
+    return ''
   }
-)
+}
+
+function readStoredRunId() {
+  try {
+    return window.sessionStorage.getItem('rift_active_run_id') || ''
+  } catch {
+    return ''
+  }
+}
+
+function writeSessionKey(key, value) {
+  try {
+    if (value) window.sessionStorage.setItem(key, value)
+    else window.sessionStorage.removeItem(key)
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+/**
+ * Stream Server-Sent Events via fetch() so Authorization Bearer headers work natively.
+ */
+async function streamSseEvents(url, headers, onEnvelope, signal) {
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: { Accept: 'text/event-stream', ...headers },
+    signal,
+  })
+
+  if (!response.ok || !response.body) {
+    throw new Error(`SSE stream failed with status ${response.status}`)
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+
+    const frames = buffer.split(/\r?\n\r?\n/)
+    buffer = frames.pop() ?? ''
+
+    for (const frame of frames) {
+      if (!frame.trim() || frame.trim().startsWith(':')) continue
+      const dataLines = frame
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trim())
+      if (dataLines.length === 0) continue
+
+      try {
+        const envelope = JSON.parse(dataLines.join('\n'))
+        const shouldStop = onEnvelope(envelope)
+        if (shouldStop) return
+      } catch {
+        // ignore malformed SSE frame
+      }
+    }
+  }
+}
+
+function mapRunToHistoryItem(run) {
+  let mappedStatus = 'error'
+  if (run.status === 'completed' || run.ciCdPassed === true) mappedStatus = 'success'
+  else if (run.status === 'failed') mappedStatus = 'failed'
+
+  return {
+    id: run.runId,
+    repoUrl: run.repoUrl,
+    timestamp: new Date(run.finishedAt || run.createdAt).toLocaleString(),
+    errorsDetected: run.errorsDetected ?? 0,
+    fixesApplied: run.fixesApplied ?? 0,
+    prNumber: run.prNumber ?? null,
+    prUrl: run.prUrl ?? null,
+    status: mappedStatus,
+  }
+}
 
 const AgentProvider = ({ children }) => {
-  // Token is optional - will use gh CLI if not provided
-  // OpenAI / Gemini key is optional - deterministic AST fixes used if not provided
-
   const [config, setConfig] = useState({
     repoUrl: '',
     teamName: '',
     leaderName: '',
-    token: '',       // Optional
-    openaiKey: '',   // Optional
-    geminiKey: ''    // Optional (Free Google AI Studio key)
+    apiKey: readStoredApiKey(),
+    token: '',
+    openaiKey: '',
+    geminiKey: '',
+    branchMode: 'per_run',
+    prPolicy: 'strict',
   })
 
   const [status, setStatus] = useState('idle')
   const [currentStep, setCurrentStep] = useState('')
+  const [activeRunId, setActiveRunId] = useState(readStoredRunId)
   const [results, setResults] = useState(null)
   const [errors, setErrors] = useState([])
   const [history, setHistory] = useState([])
@@ -49,24 +126,216 @@ const AgentProvider = ({ children }) => {
   const [branchName, setBranchName] = useState('')
   const [cicdRuns, setCicdRuns] = useState([])
 
+  const abortRef = useRef(null)
+
+  const buildHeaders = useCallback(
+    (overrideKey) => {
+      const key = (overrideKey ?? config.apiKey ?? '').trim()
+      return key ? { Authorization: `Bearer ${key}` } : {}
+    },
+    [config.apiKey]
+  )
+
   const updateConfig = useCallback((updates) => {
-    setConfig(prev => ({ ...prev, ...updates }))
+    setConfig((prev) => {
+      const next = { ...prev, ...updates }
+      if (Object.hasOwn(updates, 'apiKey')) {
+        writeSessionKey('rift_api_key', (updates.apiKey || '').trim())
+      }
+      return next
+    })
   }, [])
 
-  /** Sanitise name strictly according to RIFT specifications */
-  const sanitiseName = (s) =>
-    s.trim().toUpperCase().replace(/\s+/g, '_').replace(/[^A-Z0-9_]/g, '')
+  const applyFinalRun = useCallback((run) => {
+    const raw = run.result || {}
+    const normalized = {
+      ...raw,
+      runId: run.runId,
+      success: run.ciCdPassed ?? raw.success ?? false,
+      errorsDetected: run.errorsDetected ?? raw.errors_detected ?? 0,
+      fixesApplied: run.fixesApplied ?? raw.fixes_applied ?? 0,
+      prCreated: run.prNumber ?? raw.pr_created ?? null,
+      pullRequestNumber: run.prNumber ?? raw.pull_request_number ?? null,
+      prUrl: run.prUrl || raw.pr_url || null,
+      branchName: run.branchName || raw.branch_name || '',
+      score: run.score || raw.score || null,
+      fixes: run.fixes || raw.fixes || [],
+      ciCdTimeline: run.ciCdTimeline || raw.ci_cd_timeline || [],
+      totalTimeSeconds: run.totalTimeSeconds ?? raw.total_time_seconds ?? null,
+      repository_url: run.repoUrl,
+    }
+
+    setResults(normalized)
+    setErrors(normalized.fixes || [])
+    if (normalized.branchName) setBranchName(normalized.branchName)
+
+    const timeline = normalized.ciCdTimeline || []
+    if (timeline.length > 0) {
+      setCicdRuns(
+        timeline.map((item, idx) => ({
+          id: item.iteration || idx + 1,
+          timestamp: item.timestamp || new Date().toLocaleTimeString(),
+          status: item.status || 'failed',
+          iteration: item.iteration || idx + 1,
+          maxIterations: item.max_iterations || 5,
+        }))
+      )
+    }
+
+    if (run.startedAt) setStartTime(new Date(run.startedAt).getTime())
+    setEndTime(new Date(run.finishedAt || Date.now()).getTime())
+
+    if (run.status === 'completed' || run.ciCdPassed === true) {
+      setStatus('success')
+      setCurrentStep('Analysis and healing completed!')
+    } else if (run.status === 'failed') {
+      setStatus('failed')
+      setCurrentStep('CI/CD checks finished with remaining failures.')
+    } else {
+      setStatus('error')
+      setError(run.errorMessage || `Run ended with status: ${run.status}`)
+      setCurrentStep('')
+    }
+
+    writeSessionKey('rift_active_run_id', '')
+  }, [])
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const res = await api.get('/api/runs?limit=20', {
+        headers: buildHeaders(),
+      })
+      const runs = res.data?.runs || []
+      setHistory(runs.map(mapRunToHistoryItem))
+    } catch {
+      // Ignore unauthorized or offline errors silently until user connects
+    }
+  }, [buildHeaders])
+
+  const watchRun = useCallback(
+    async (runId) => {
+      if (abortRef.current) abortRef.current.abort()
+      const controller = new AbortController()
+      abortRef.current = controller
+
+      const headers = buildHeaders()
+      const eventsUrl = `${API_BASE}/api/runs/${runId}/events`
+
+      try {
+        await streamSseEvents(
+          eventsUrl,
+          headers,
+          (envelope) => {
+            const payload = envelope?.payload || {}
+            const type = envelope?.type || payload.type
+
+            if (payload.branch_name) setBranchName(payload.branch_name)
+
+            if (type === 'RUN_QUEUED') {
+              setCurrentStep('Queued for sandbox execution...')
+            } else if (type === 'STAGE_STARTED') {
+              const stageMap = {
+                worker_started: 'Clone & prepare isolated workspace...',
+                analyze_repo: 'Analyze repository & discover test suites...',
+              }
+              setCurrentStep(stageMap[payload.stage] || `Running stage: ${payload.stage}`)
+            } else if (type === 'ITERATION_UPDATE') {
+              setCurrentStep(
+                `Analyze & Test Iteration ${payload.iteration}/${payload.max_iterations}`
+              )
+              setCicdRuns((prev) => {
+                const entry = {
+                  id: payload.iteration,
+                  iteration: payload.iteration,
+                  maxIterations: payload.max_iterations || 5,
+                  status: payload.status || 'failed',
+                  timestamp: payload.timestamp || new Date().toLocaleTimeString(),
+                }
+                const filtered = prev.filter((item) => item.id !== entry.id)
+                return [...filtered, entry].sort((a, b) => a.iteration - b.iteration)
+              })
+            } else if (type === 'ERROR_CLASSIFIED') {
+              setCurrentStep(`Detect & classify (${payload.errors_count} issues)`)
+            } else if (type === 'PATCH_APPLIED') {
+              setCurrentStep(`Fix applied (${payload.fixes_count} repairs)`)
+            } else if (type === 'PR_CREATED') {
+              setCurrentStep(`PR #${payload.pr_number} published`)
+            }
+
+            return TERMINAL_EVENT_TYPES.has(type)
+          },
+          controller.signal
+        )
+      } catch (streamErr) {
+        if (controller.signal.aborted) return
+        console.warn('SSE stream interrupted, fetching run state:', streamErr.message)
+      }
+
+      try {
+        const finalRes = await api.get(`/api/runs/${runId}`, { headers })
+        if (finalRes.data?.run) {
+          applyFinalRun(finalRes.data.run)
+        }
+        await loadHistory()
+      } catch (fetchErr) {
+        if (!controller.signal.aborted) {
+          setError(fetchErr.response?.data?.message || fetchErr.message)
+          setStatus('error')
+          writeSessionKey('rift_active_run_id', '')
+        }
+      }
+    },
+    [applyFinalRun, buildHeaders, loadHistory]
+  )
+
+  useEffect(() => {
+    let active = true
+    const headers = buildHeaders()
+
+    api
+      .get('/api/runs?limit=20', { headers })
+      .then((res) => {
+        if (!active) return
+        const runs = res.data?.runs || []
+        setHistory(runs.map(mapRunToHistoryItem))
+      })
+      .catch(() => {})
+
+    const pendingRunId = readStoredRunId()
+    if (!pendingRunId) {
+      return () => {
+        active = false
+      }
+    }
+
+    api
+      .get(`/api/runs/${pendingRunId}`, { headers })
+      .then((res) => {
+        if (!active) return
+        const run = res.data?.run
+        if (!run) return
+        if (run.status === 'queued' || run.status === 'running') {
+          setActiveRunId(run.runId)
+          setStatus('running')
+          if (run.branchName) setBranchName(run.branchName)
+          setStartTime(new Date(run.startedAt || run.createdAt).getTime())
+          watchRun(run.runId)
+        } else {
+          applyFinalRun(run)
+        }
+      })
+      .catch(() => {})
+
+    return () => {
+      active = false
+    }
+  }, [applyFinalRun, buildHeaders, watchRun])
 
   const runAgent = useCallback(async () => {
     if (!config.repoUrl || !config.teamName || !config.leaderName) {
       setError('Please fill in all required fields')
       return
     }
-
-    const t = sanitiseName(config.teamName)
-    const l = sanitiseName(config.leaderName)
-    const expectedBranch = `${t}_${l}_AI_Fix`
-    setBranchName(expectedBranch)
 
     const now = Date.now()
     setStartTime(now)
@@ -76,66 +345,33 @@ const AgentProvider = ({ children }) => {
     setResults(null)
     setErrors([])
     setCicdRuns([])
-    setCurrentStep('Multi-Agent Orchestrator initialized...')
+    setBranchName('')
+    setCurrentStep('Submitting run to queue...')
 
     try {
-      const response = await api.post('/api/run-agent', {
-        repoUrl: config.repoUrl,
-        teamName: config.teamName,
-        leaderName: config.leaderName,
-        token: config.token,
-        openaiKey: config.openaiKey,
-        geminiKey: config.geminiKey
-      })
+      const response = await api.post(
+        '/api/runs',
+        {
+          repoUrl: config.repoUrl,
+          teamName: config.teamName,
+          leaderName: config.leaderName,
+          token: config.token,
+          openaiKey: config.openaiKey,
+          geminiKey: config.geminiKey,
+          branchMode: config.branchMode,
+          prPolicy: config.prPolicy,
+        },
+        { headers: buildHeaders() }
+      )
 
-      const finished = Date.now()
-      setEndTime(finished)
-      setResults(response.data)
+      const { runId, branchName: queuedBranch } = response.data
+      setActiveRunId(runId)
+      writeSessionKey('rift_active_run_id', runId)
+      if (queuedBranch) setBranchName(queuedBranch)
 
-      const appliedFixes = response.data.fixes || []
-      setErrors(appliedFixes)
-      if (response.data.branchName) {
-        setBranchName(response.data.branchName)
-      }
-
-      // Populate real CI/CD timeline runs from backend
-      const rawTimeline = response.data.ciCdTimeline || []
-      if (rawTimeline.length > 0) {
-        setCicdRuns(rawTimeline.map((item, idx) => ({
-          id: item.iteration || idx + 1,
-          timestamp: item.timestamp || new Date().toLocaleTimeString(),
-          status: item.status || 'passed',
-          iteration: item.iteration || idx + 1,
-          maxIterations: item.max_iterations || 5
-        })))
-      } else {
-        // Fallback single run if tests succeeded on pass 1
-        setCicdRuns([{
-          id: 1,
-          timestamp: new Date().toLocaleTimeString(),
-          status: response.data.success !== false ? 'passed' : 'failed',
-          iteration: 1,
-          maxIterations: 5
-        }])
-      }
-
-      setStatus('success')
-      setCurrentStep('Analysis and healing completed!')
-
-      setHistory(prev => [{
-        id: finished,
-        repoUrl: config.repoUrl,
-        timestamp: new Date().toLocaleString(),
-        errorsDetected: response.data.errorsDetected || 0,
-        fixesApplied: response.data.fixesApplied || 0,
-        prNumber: response.data.prCreated,
-        status: response.data.success !== false ? 'success' : 'failed'
-      }, ...prev])
-
+      await watchRun(runId)
     } catch (err) {
-      const finished = Date.now()
-      setEndTime(finished)
-
+      setEndTime(Date.now())
       let errorMessage = 'An error occurred'
       if (err.response) errorMessage = err.response.data?.message || err.message
       else if (err.request) errorMessage = 'No response from server. Make sure the backend is running.'
@@ -143,23 +379,31 @@ const AgentProvider = ({ children }) => {
 
       setError(errorMessage)
       setStatus('error')
-
-      setHistory(prev => [{
-        id: finished,
-        repoUrl: config.repoUrl,
-        timestamp: new Date().toLocaleString(),
-        errorsDetected: 0,
-        fixesApplied: 0,
-        prNumber: null,
-        status: 'error'
-      }, ...prev])
+      writeSessionKey('rift_active_run_id', '')
     }
-  }, [config])
+  }, [buildHeaders, config, watchRun])
+
+  const cancelAgent = useCallback(async () => {
+    if (!activeRunId) return
+    try {
+      await api.post(
+        `/api/runs/${activeRunId}/cancel`,
+        {},
+        { headers: buildHeaders() }
+      )
+      setCurrentStep('Cancelling run...')
+    } catch (err) {
+      setError(err.response?.data?.message || err.message)
+    }
+  }, [activeRunId, buildHeaders])
 
   const clearResults = useCallback(() => {
+    if (abortRef.current) abortRef.current.abort()
     setResults(null)
     setErrors([])
     setStatus('idle')
+    setActiveRunId('')
+    writeSessionKey('rift_active_run_id', '')
     setCurrentStep('')
     setError(null)
     setCicdRuns([])
@@ -167,21 +411,26 @@ const AgentProvider = ({ children }) => {
   }, [])
 
   const value = {
-    config, updateConfig,
-    status, currentStep,
-    results, errors,
-    history, error,
-    startTime, endTime,
+    config,
+    updateConfig,
+    status,
+    currentStep,
+    activeRunId,
+    results,
+    errors,
+    history,
+    error,
+    startTime,
+    endTime,
     branchName,
     cicdRuns,
-    runAgent, clearResults
+    runAgent,
+    cancelAgent,
+    clearResults,
+    loadHistory,
   }
 
-  return (
-    <AgentContext.Provider value={value}>
-      {children}
-    </AgentContext.Provider>
-  )
+  return <AgentContext.Provider value={value}>{children}</AgentContext.Provider>
 }
 
 export { AgentProvider }

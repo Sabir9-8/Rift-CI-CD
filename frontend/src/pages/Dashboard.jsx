@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   Play, CheckCircle, XCircle, Clock, GitBranch, GitPullRequest, FileCode,
@@ -6,7 +6,7 @@ import {
   Zap, Target, TrendingUp, Activity, Link, Users, Timer,
   ShieldCheck, ShieldX, BarChart2
 } from 'lucide-react'
-import { useAgent } from '../context/AgentContext'
+import { useAgent } from '../context/useAgent'
 
 /* ─── helpers ─────────────────────────────────────────────────── */
 const fmtElapsed = (ms) => {
@@ -395,7 +395,7 @@ const Dashboard = () => {
     status, currentStep,
     results, errors,
     history, error: agentError,
-    runAgent, clearResults,
+    runAgent, cancelAgent, clearResults,
     startTime, endTime,
     branchName, cicdRuns
   } = useAgent()
@@ -405,14 +405,15 @@ const Dashboard = () => {
       idle: { cls: 'status-idle', text: 'Ready' },
       running: { cls: 'status-running', text: 'Running' },
       success: { cls: 'status-success', text: 'Completed' },
+      failed: { cls: 'status-error', text: 'Failed' },
       error: { cls: 'status-error', text: 'Error' }
     }
     return map[status] || map.idle
   }
 
   const statusBadge = getStatusBadge()
-  const cicdPassed = results ? results.success !== false : null
-  const showResults = status === 'success' && results
+  const cicdPassed = results ? results.success === true : null
+  const showResults = (status === 'success' || status === 'failed') && results
 
   return (
     <div className="dashboard">
@@ -465,7 +466,7 @@ const Dashboard = () => {
               <label style={{ fontSize: '0.75rem', color: '#8b949e' }}>GitHub Token (Optional)</label>
               <input
                 type="password"
-                placeholder="ghp_... (or rely on gh CLI)"
+                placeholder="ghp_... (or server env)"
                 value={config.token || ''}
                 onChange={e => updateConfig({ token: e.target.value })}
                 disabled={status === 'running'}
@@ -490,6 +491,44 @@ const Dashboard = () => {
             </div>
           </div>
 
+          <div className="form-group" style={{ marginTop: '0.75rem' }}>
+            <label style={{ fontSize: '0.75rem', color: '#8b949e' }}>Rift API Key (Required when Auth Enabled)</label>
+            <input
+              type="password"
+              placeholder="Bearer token matching server RIFT_API_KEY"
+              value={config.apiKey || ''}
+              onChange={e => updateConfig({ apiKey: e.target.value })}
+              disabled={status === 'running'}
+            />
+          </div>
+
+          <div className="form-row" style={{ marginTop: '0.75rem' }}>
+            <div className="form-group">
+              <label style={{ fontSize: '0.75rem', color: '#8b949e' }}>Branch Mode</label>
+              <select
+                value={config.branchMode || 'per_run'}
+                onChange={e => updateConfig({ branchMode: e.target.value })}
+                disabled={status === 'running'}
+                style={{ width: '100%', padding: '0.65rem', borderRadius: 8, background: 'rgba(0,0,0,0.25)', color: '#e6edf3', border: '1px solid rgba(255,255,255,0.1)' }}
+              >
+                <option value="per_run">Per-Run Safe (rift/fix-&lt;id&gt;)</option>
+                <option value="hackathon">Hackathon (TEAM_LEADER_AI_Fix)</option>
+              </select>
+            </div>
+            <div className="form-group">
+              <label style={{ fontSize: '0.75rem', color: '#8b949e' }}>PR Policy</label>
+              <select
+                value={config.prPolicy || 'strict'}
+                onChange={e => updateConfig({ prPolicy: e.target.value })}
+                disabled={status === 'running'}
+                style={{ width: '100%', padding: '0.65rem', borderRadius: 8, background: 'rgba(0,0,0,0.25)', color: '#e6edf3', border: '1px solid rgba(255,255,255,0.1)' }}
+              >
+                <option value="strict">Strict (PR only if tests pass)</option>
+                <option value="draft_on_fail">Draft PR on remaining failures</option>
+              </select>
+            </div>
+          </div>
+
           <button
             className="btn btn-primary"
             style={{ width: '100%', marginTop: '1rem' }}
@@ -501,7 +540,17 @@ const Dashboard = () => {
               : <><Play size={18} style={{ marginRight: 8 }} /> Run Agent</>}
           </button>
 
-          {status !== 'idle' && (
+          {status === 'running' && (
+            <button
+              className="btn btn-secondary"
+              style={{ width: '100%', marginTop: '0.75rem', borderColor: '#f85149', color: '#f85149' }}
+              onClick={cancelAgent}
+            >
+              <XCircle size={16} style={{ marginRight: 8 }} /> Cancel Run
+            </button>
+          )}
+
+          {status !== 'idle' && status !== 'running' && (
             <button
               className="btn btn-secondary"
               style={{ width: '100%', marginTop: '0.75rem' }}
@@ -512,7 +561,7 @@ const Dashboard = () => {
           )}
 
           {/* Branch preview */}
-          {config.teamName && config.leaderName && (
+          {(branchName || (config.teamName && config.leaderName)) && (
             <div style={{
               marginTop: '1rem', padding: '0.65rem 0.9rem',
               background: 'rgba(59,130,246,0.08)',
@@ -521,7 +570,9 @@ const Dashboard = () => {
             }}>
               <span style={{ color: '#8b949e' }}>Branch: </span>
               <span style={{ color: '#58a6ff', fontFamily: 'monospace', fontWeight: 600 }}>
-                {branchName || `${config.teamName.toUpperCase().replace(/\s+/g, '_')}_${config.leaderName.toUpperCase().replace(/\s+/g, '_')}_AI_Fix`}
+                {branchName || (config.branchMode === 'hackathon'
+                  ? `${config.teamName.toUpperCase().replace(/\s+/g, '_')}_${config.leaderName.toUpperCase().replace(/\s+/g, '_')}_AI_Fix`
+                  : 'rift/fix-<run_id>')}
               </span>
             </div>
           )}
@@ -601,8 +652,9 @@ const Dashboard = () => {
                 {/* PR link */}
                 {(results?.prCreated || results?.pullRequestNumber || results?.pull_request_number || results?.pr_created) && (() => {
                   const prNum = results.prCreated || results.pullRequestNumber || results.pull_request_number || results.pr_created
-                  const repoBase = (config.repoUrl || results.repository_url || '').replace(/\.git$/, '')
-                  const prUrl = repoBase.startsWith('http') ? `${repoBase}/pull/${prNum}` : `https://github.com/${repoBase}/pull/${prNum}`
+                  const repoBase = (config.repoUrl || results.repository_url || '').replace(/\/+$/, '').replace(/\.git$/, '')
+                  const fallbackUrl = repoBase.startsWith('http') ? `${repoBase}/pull/${prNum}` : `https://github.com/${repoBase}/pull/${prNum}`
+                  const prUrl = results.prUrl || results.pr_url || fallbackUrl
                   return (
                     <div style={{ textAlign: 'center', marginTop: '1.25rem', marginBottom: '0.5rem' }}>
                       <a
