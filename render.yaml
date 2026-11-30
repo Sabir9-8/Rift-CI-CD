@@ -1,19 +1,25 @@
 # Render Blueprint Configuration
-# This file defines the services needed to deploy RiftAgent on Render
-# 
-# To deploy:
-# 1. Install Render CLI: npm install -g @render/cli
-# 2. Run: render blueprint render.yaml
-#
-# Or use the Render Dashboard to create services manually.
+# Single-service backend (Docker: Node 22 + Python 3.11 + SQLite WAL disk) + Render Key Value + Static Frontend
 
 services:
-  # Backend Web Service (Node.js)
+  # Managed Redis (Render Key Value) for BullMQ queue & SSE Pub/Sub
+  - type: keyvalue
+    name: riftagent-redis
+    plan: free
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+  # Backend Web Service (Docker ensures exact Node 22 + Python 3.11 + uv + gh runtime)
   - type: web
     name: riftagent-backend
-    env: node
-    buildCommand: cd backend && npm install && cd .. && pip install -r requirements.txt
-    startCommand: node backend/server.js
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /api/health
+    disk:
+      name: rift-data
+      mountPath: /var/data/rift
+      sizeGB: 1
     envVars:
       - key: NODE_ENV
         value: production
@@ -21,7 +27,30 @@ services:
         value: "3002"
       - key: PYTHONPATH
         value: "."
+      - key: SANDBOX_DRIVER
+        value: local_venv
+      - key: PR_POLICY
+        value: strict
+      - key: BRANCH_MODE
+        value: per_run
+      - key: SQLITE_PATH
+        value: /var/data/rift/rift.db
+      - key: RIFT_RUNS_DIR
+        value: /tmp/rift/runs
+      - key: WORKER_CONCURRENCY
+        value: "2"
+      - key: ALLOWED_ORIGINS
+        value: https://riftagent-frontend.onrender.com
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: riftagent-redis
+          property: connectionString
+      - key: RIFT_API_KEY
+        sync: false
       - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_WEBHOOK_SECRET
         sync: false
       - key: OPENAI_API_KEY
         sync: false
@@ -31,9 +60,12 @@ services:
   # Frontend Static Site
   - type: static
     name: riftagent-frontend
-    buildCommand: cd frontend && npm install && npm run build
+    buildCommand: cd frontend && npm ci && npm run build
     publishDir: frontend/dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
     envVars:
       - key: VITE_API_URL
         value: https://riftagent-backend.onrender.com
-

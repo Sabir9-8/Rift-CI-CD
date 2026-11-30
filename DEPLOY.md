@@ -1,75 +1,85 @@
-# RiftAgent Deployment Configuration
+# RiftAgent Deployment Configuration (Render Production Architecture)
 
 ## Overview
-This is a full-stack application (React 19 frontend + Express.js backend + LangGraph Python agent).
+
+Rift-CI-CD runs as a decoupled remediation service:
+- **Frontend (`riftagent-frontend`):** React 19 + Vite static SPA consuming `POST /api/runs` and live SSE `/api/runs/:runId/events`.
+- **Backend Control Plane & Worker (`riftagent-backend`):** Express API + in-container BullMQ worker backed by **Render Key Value (Redis)** and a **SQLite WAL database** on a Render Persistent Disk (`/var/data/rift`).
+- **Execution Sandbox (`SANDBOX_DRIVER`):** Uses `local_venv` by default on Render (isolated per-run `.rift-venv`, scrubbed environment, `ulimit` and process-group teardown), or `docker` (`--network=none` ephemeral containers via `docker/sandbox.Dockerfile`) on Docker-capable VMs.
 
 ---
 
-## Deployment Options
+## Option 1: Render Blueprint (`render.yaml`) [Recommended]
 
-### Option 1: Vercel (Frontend) + Railway / Render (Backend) [Recommended]
-
-This is the cleanest and most scalable architecture:
-
-#### Step 1: Deploy Backend (Railway or Render)
-1. **Create project on [Railway](https://railway.app) or [Render](https://render.com)**.
-2. **Connect repository**: `https://github.com/Sabir9-8/Rift-CI-CD`.
-3. **Build using Dockerfile**: Railway auto-detects `Dockerfile` in the root.
-4. **Environment Variables**:
-   * `PORT`: `3002`
-   * `GITHUB_TOKEN`: (Optional GitHub PAT)
-   * `GEMINI_API_KEY`: (Optional free Google AI Studio key)
-   * `OPENAI_API_KEY`: (Optional OpenAI key)
-5. Copy your live backend service URL (e.g. `https://rift-backend-production.up.railway.app`).
-
-#### Step 2: Deploy Frontend on Vercel
-1. **Import repository on [Vercel](https://vercel.com)**.
-2. Vercel automatically detects `vercel.json` and Vite.
-3. In **Environment Variables**, add:
-   * **`VITE_API_URL`**: `https://your-backend-url.up.railway.app` (the URL from Step 1)
-4. Click **Deploy**. Your React dashboard will be live at `https://your-app.vercel.app`!
+1. Deploy directly from [render.yaml](file:///Users/mdsabir/Rift-CI-CD/render.yaml):
+   - **`riftagent-redis`** (`type: keyvalue`, `maxmemoryPolicy: noeviction`, internal-only `ipAllowList: []`) automatically supplies `REDIS_URL` for BullMQ and SSE Pub/Sub.
+   - **`riftagent-backend`** (`runtime: docker` using [Dockerfile](file:///Users/mdsabir/Rift-CI-CD/Dockerfile), providing **Node 22 LTS + Python 3.11 + `uv` + `gh`**, with Persistent Disk `rift-data` mounted at `/var/data/rift`, `healthCheckPath: /api/health`, and `docker-entrypoint.sh` ensuring writable disk permissions before dropping to non-root `appuser`):
+     - `NODE_ENV=production`
+     - `PORT=3002`
+     - `PYTHONPATH=.`
+     - `SANDBOX_DRIVER=local_venv`
+     - `PR_POLICY=strict` *(skips PR creation if tests fail; set `draft_on_fail` to open Draft PRs)*
+     - `BRANCH_MODE=per_run` *(creates `rift/fix-<run_id>` branches without `--force`; set `hackathon` for `TEAM_LEADER_AI_Fix`)*
+     - `SQLITE_PATH=/var/data/rift/rift.db`
+     - `RIFT_RUNS_DIR=/tmp/rift/runs`
+     - `WORKER_CONCURRENCY=2`
+     - `ALLOWED_ORIGINS=https://riftagent-frontend.onrender.com`
+     - `RIFT_API_KEY` *(strong random Bearer token required for `/api/runs*`)*
+     - `REDIS_URL` *(wired automatically from `riftagent-redis`)*
+     - `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, `GEMINI_API_KEY`, `OPENAI_API_KEY` *(optional secrets via Render Environment)*
+   - **`riftagent-frontend`** (Static Site with `/* -> /index.html` SPA rewrite for `/dashboard`):
+     - `VITE_API_URL=https://riftagent-backend.onrender.com`
 
 ---
 
-### Option 2: All-in-One Docker Deployment
-Deploy both backend and pre-built frontend in a single container:
+## Option 2: All-in-One Docker Deployment
+
+Build and run the production service container (non-root `appuser` with Node, Python, `uv`, and `gh`):
+
 ```bash
-# Build container
-docker build -t riftagent .
-
-# Run container
-docker run -p 3002:3002 -e GITHUB_TOKEN=xxx -e GEMINI_API_KEY=xxx riftagent
+docker build -t riftagent:prod .
+docker run -p 3002:3002 \
+  -v rift_data:/var/data/rift \
+  -e RIFT_API_KEY=change-me \
+  -e REDIS_URL=redis://host.docker.internal:6379 \
+  -e ALLOWED_ORIGINS=http://localhost:3002 \
+  -e GITHUB_TOKEN=your_pat \
+  -e GEMINI_API_KEY=your_key \
+  riftagent:prod
 ```
-Open `http://localhost:3002` in your browser.
+
+If running on a Docker-enabled host where you also want `SANDBOX_DRIVER=docker` (`--network=none` ephemeral containers), build the sandbox image:
+
+```bash
+docker build -f docker/sandbox.Dockerfile -t riftagent-sandbox:latest .
+```
 
 ---
 
-### Option 3: Render Web Service & Static Site
-1. **Backend Web Service**:
-   * Build Command: `cd backend && npm install && cd .. && pip install -r requirements.txt`
-   * Start Command: `node backend/server.js`
-   * Port: `3002`
-2. **Frontend Static Site**:
-   * Build Command: `cd frontend && npm install && npm run build`
-   * Publish Directory: `frontend/dist`
-   * Environment Variable: `VITE_API_URL=https://<your-backend-service>.onrender.com`
+## Environment Variables Reference
 
-## Environment Variables
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `PORT` | Yes | `3002` | Express HTTP port |
+| `RIFT_API_KEY` | Yes (prod) | — | Bearer / `X-API-Key` secret guarding API routes |
+| `REDIS_URL` | Yes (prod) | — | Redis URL for BullMQ queue & SSE Pub/Sub |
+| `SQLITE_PATH` | Yes | `/var/data/rift/rift.db` | SQLite WAL file path on Render Persistent Disk |
+| `ALLOWED_ORIGINS` | Yes (prod) | — | Comma-separated CORS origin allowlist |
+| `ALLOWED_REPO_OWNERS` | Recommended | — | Optional GitHub owner allowlist for multi-tenant safety |
+| `SANDBOX_DRIVER` | No | `local_venv` | `local_venv` (Render default) or `docker` |
+| `PR_POLICY` | No | `strict` | `strict` (PR only when tests pass) or `draft_on_fail` |
+| `BRANCH_MODE` | No | `per_run` | `per_run` (`rift/fix-<id>`) or `hackathon` |
+| `GITHUB_WEBHOOK_SECRET` | Optional | — | HMAC SHA-256 secret for `POST /api/webhooks/github` |
+| `GITHUB_TOKEN` | Optional | — | GitHub token (`repo` scope) for cloning & PR creation |
+| `GEMINI_API_KEY` / `OPENAI_API_KEY` | Optional | — | LLM provider keys (`google-genai` / `openai>=1.0.0`) |
 
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `PORT` | Yes | Server port (default: 3002) |
-| `GITHUB_TOKEN` | No | GitHub token for creating PRs |
-| `OPENAI_API_KEY` | No | OpenAI API key for AI-powered fixes |
-| `PYTHONPATH` | Yes | Set to `.` for Python imports |
+---
 
-## Important Notes
+## GitHub Webhook Configuration
 
-1. **Long-running processes**: The Python agent can take 5-15 minutes to analyze repositories. Ensure your deployment platform supports long-running processes (not serverless).
+Point repository `workflow_run` / `check_suite` webhooks to:
+- **Payload URL:** `https://<your-backend-host>/api/webhooks/github`
+- **Content type:** `application/json`
+- **Secret:** Value matching `GITHUB_WEBHOOK_SECRET`
 
-2. **API calls from frontend**: Update the frontend's API base URL to point to your deployed backend:
-   - Development: `http://localhost:3002`
-   - Production: `https://your-backend-url.com`
-
-3. **CORS**: The backend is configured to accept requests from the frontend domain in production.
-
+Rift verifies `X-Hub-Signature-256`, ignores its own `rift/fix-*` and `*_AI_Fix` branches, and deduplicates runs by `(repo_url, head_sha)`.
