@@ -181,6 +181,8 @@ const AgentProvider = ({ children }) => {
       branchName: run.branchName || raw.branch_name || '',
       score: run.score || raw.score || null,
       fixes: run.fixes || raw.fixes || [],
+      diagnosticSummary: raw.diagnostic_summary || [],
+      errorMessage: run.errorMessage || raw.error || null,
       ciCdTimeline: run.ciCdTimeline || raw.ci_cd_timeline || [],
       totalTimeSeconds: run.totalTimeSeconds ?? raw.total_time_seconds ?? null,
       repository_url: run.repoUrl,
@@ -281,7 +283,18 @@ const AgentProvider = ({ children }) => {
             } else if (type === 'ERROR_CLASSIFIED') {
               setCurrentStep(`Detect & classify (${payload.errors_count} issues)`)
             } else if (type === 'PATCH_APPLIED') {
-              setCurrentStep(`Fix applied (${payload.fixes_count} repairs)`)
+              if (payload.fixes_count === 0 && (payload.failed_count || 0) > 0) {
+                const firstDiag = Array.isArray(payload.diagnostics) ? payload.diagnostics[0] : null
+                const reason =
+                  firstDiag?.failure_reason ||
+                  firstDiag?.llm_error ||
+                  firstDiag?.rollback_reason ||
+                  firstDiag?.skip_reason ||
+                  'no patches applied'
+                setCurrentStep(`No fix applied (${payload.failed_count} failed): ${reason}`)
+              } else {
+                setCurrentStep(`Fix applied (${payload.fixes_count} repairs)`)
+              }
             } else if (type === 'PR_CREATED') {
               setCurrentStep(`PR #${payload.pr_number} published`)
             }

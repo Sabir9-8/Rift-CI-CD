@@ -273,6 +273,23 @@ export function createAgentProcessor({
           const scoreData = parsedResult.score || parsedResult.score_breakdown || null
           const totalTimeSeconds = parsedResult.total_time_seconds ?? null
 
+          const diagnosticSummary = Array.isArray(parsedResult.diagnostic_summary)
+            ? parsedResult.diagnostic_summary
+            : []
+          const fixDiagnosticFallback = (parsedResult.fixes || [])
+            .map(
+              (f) =>
+                f?.failure_reason ||
+                f?.llm_error ||
+                f?.rollback_reason ||
+                f?.skip_reason ||
+                null
+            )
+            .find(Boolean)
+          const derivedErrorMessage =
+            parsedResult.error ||
+            (!isSuccess ? diagnosticSummary[0] || fixDiagnosticFallback || null : null)
+
           await runsStore.updateRun(runId, {
             status: finalStatus,
             branch_name: parsedResult.branch_name || '',
@@ -284,7 +301,7 @@ export function createAgentProcessor({
             fixes_applied: fixesApplied,
             total_time_seconds: totalTimeSeconds,
             result_json: JSON.stringify(parsedResult),
-            error_message: parsedResult.error || null,
+            error_message: derivedErrorMessage,
             finished_at: finishedAt,
           })
 
@@ -296,6 +313,7 @@ export function createAgentProcessor({
             pr_number: prNumber,
             pr_url: prUrl,
             total_time_seconds: totalTimeSeconds,
+            ...(derivedErrorMessage ? { error_message: derivedErrorMessage } : {}),
             timestamp: finishedAt,
           })
           return resolve({ status: finalStatus })

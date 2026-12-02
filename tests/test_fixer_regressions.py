@@ -207,6 +207,8 @@ def test_fixer_rolls_back_syntax_and_test_regressions(monkeypatch, tmp_path):
 
     res_syn = code_repair_agent(state)
     assert res_syn["fixes_applied"][0]["status"] == "Rejected (Syntax Regression)"
+    assert "Syntax regression" in res_syn["fixes_applied"][0]["rollback_reason"]
+    assert res_syn["fixes_applied"][0]["failure_reason"] == res_syn["fixes_applied"][0]["rollback_reason"]
     assert (repo / "calc.py").read_text(encoding="utf-8") == orig_calc
 
     # 2. Test regression patch (increases failures from 1 -> 2) must roll back
@@ -219,6 +221,8 @@ def test_fixer_rolls_back_syntax_and_test_regressions(monkeypatch, tmp_path):
     )
     res_reg = code_repair_agent(state)
     assert res_reg["fixes_applied"][0]["status"] == "Rejected (Test Regression)"
+    assert "Test failures increased from 1 to 2" in res_reg["fixes_applied"][0]["rollback_reason"]
+    assert res_reg["fixes_applied"][0]["failure_reason"] == res_reg["fixes_applied"][0]["rollback_reason"]
     assert (repo / "calc.py").read_text(encoding="utf-8") == orig_calc
 
 
@@ -334,3 +338,96 @@ def test_call_google_genai_enables_vertexai_for_aq_keys(monkeypatch):
 
     assert _call_google_genai("hi", "AIzaDummyStudioKey1234567890", ["gemini-2.5-flash"]) == "ok"
     assert init_calls[1] == {"api_key": "AIzaDummyStudioKey1234567890"}
+
+
+def test_fixer_surfaces_zero_fix_diagnostics_and_scrubs_secrets(monkeypatch, tmp_path, capsys):
+    repo = tmp_path / "diag_repo"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "broken.py").write_text("if x = 1\n    pass\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # 1. Missing keys + missing target file -> explicit skip_reason on both
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    base_state = {
+        "clone_path": str(repo),
+        "sandbox_dir": str(tmp_path / "sbx"),
+        "sandbox_driver": "local_venv",
+        "current_iteration": 1,
+        "openai_key": "",
+        "gemini_key": "",
+        "detected_errors": [
+            {"file": "broken.py", "line": 1, "bug_type": "SYNTAX", "message": "SyntaxError: invalid syntax"},
+            {"file": "missing.py", "line": 1, "bug_type": "SYNTAX", "message": "SyntaxError: missing"},
+        ],
+        "fixes_applied": [],
+    }
+    res_no_key = code_repair_agent(base_state)
+    by_file = {f["file"]: f for f in res_no_key["fixes_applied"]}
+    assert by_file["broken.py"]["status"] == "Failed"
+    assert "No LLM API key provided" in by_file["broken.py"]["skip_reason"]
+    assert by_file["missing.py"]["status"] == "Failed"
+    assert "not found" in by_file["missing.py"]["skip_reason"]
+
+    out = capsys.readouterr().out
+    event_line = [ln for ln in out.splitlines() if ln.startswith("EVENT:")][-1]
+    evt = json.loads(event_line[6:])
+    assert evt["type"] == "PATCH_APPLIED"
+    assert evt["fixes_count"] == 0
+    assert evt["failed_count"] == 2
+    assert len(evt["diagnostics"]) == 2
+
+    # 2. Gemini SDK exception leaking an AQ. token + OpenAI empty response -> redacted llm_error
+    secret_aq = "AQ.SecretVertexToken1234567890"
+    secret_sk = "sk-SecretOpenAIToken1234567890"
+
+    def fail_genai(*a, **k):
+        raise RuntimeError(f"403 Unauthorized for key={secret_aq}")
+
+    monkeypatch.setattr("rift.llm._call_google_genai", fail_genai)
+    monkeypatch.setattr("rift.llm._call_openai", lambda *a, **k: None)
+    capsys.readouterr()
+
+    state_sdk_err = {
+        **base_state,
+        "gemini_key": secret_aq,
+        "openai_key": secret_sk,
+        "detected_errors": [
+            {"file": "broken.py", "line": 1, "bug_type": "SYNTAX", "message": "SyntaxError: invalid syntax"}
+        ],
+    }
+    res_err = code_repair_agent(state_sdk_err)
+    row = res_err["fixes_applied"][0]
+    assert row["status"] == "Failed"
+    assert "403 Unauthorized" in row["llm_error"]
+    assert secret_aq not in row["llm_error"]
+    assert secret_sk not in row["llm_error"]
+    event_out = capsys.readouterr().out
+    assert secret_aq not in event_out
+    assert secret_sk not in event_out
+
+    # 3. Unparseable LLM output -> identifies provider and unparseable output
+    monkeypatch.setattr("rift.llm._call_openai", lambda *a, **k: "Sorry, cannot fix that.")
+    state_unparseable = {
+        **base_state,
+        "openai_key": secret_sk,
+        "detected_errors": [
+            {"file": "broken.py", "line": 1, "bug_type": "SYNTAX", "message": "SyntaxError: invalid syntax"}
+        ],
+    }
+    res_unparse = code_repair_agent(state_unparseable)
+    row_u = res_unparse["fixes_applied"][0]
+    assert row_u["provider_used"] == "openai:gpt-4o-mini"
+    assert "Unparseable response" in row_u["llm_error"]
+
+    # 4. Non-matching SEARCH/REPLACE block -> records apply failure reason
+    monkeypatch.setattr(
+        "rift.llm._call_openai",
+        lambda *a, **k: json.dumps([{"file": "broken.py", "search": "nonexistent_code", "replace": "if x == 1:"}]),
+    )
+    res_nomatch = code_repair_agent(state_unparseable)
+    row_nm = res_nomatch["fixes_applied"][0]
+    assert row_nm["provider_used"] == "openai:gpt-4o-mini"
+    assert "Search block matched 0 times" in row_nm["failure_reason"]

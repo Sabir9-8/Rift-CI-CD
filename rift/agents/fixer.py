@@ -14,8 +14,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from rift.events import emit_event
-from rift.llm import PatchEdit, generate_llm_patches
+from rift.events import emit_event, sanitize_sensitive_data
+from rift.llm import PatchEdit, generate_llm_patches, pop_last_patch_diagnostics
 from rift.sandbox import get_sandbox_driver
 from rift.state import AgentState
 
@@ -249,25 +249,58 @@ def code_repair_agent(state: AgentState) -> Dict[str, Any]:
     # 2. Process all detected issues
     for err in raw_errors:
         rel_file = str(err.get("file") or "").replace("\\", "/")
-        target_path = _safe_repo_target(clone_path, rel_file)
-        if target_path is None or not target_path.exists():
-            continue
-
         line_no = int(err.get("line") or 1)
         btype = str(err.get("bug_type") or "LOGIC")
         fix_action = str(err.get("fix_action") or "apply repair")
         expected_str = str(err.get("expected_dashboard_output") or "")
         key = f"{rel_file}:{line_no}:{btype}"
+        commit_msg = f"[AI-AGENT] Fix {btype} error in {rel_file} line {line_no}"
+
+        def _scrub(text: Optional[str]) -> Optional[str]:
+            if not text:
+                return None
+            return sanitize_sensitive_data(text, extra_secrets=[openai_key, gemini_key])
+
+        target_path = _safe_repo_target(clone_path, rel_file)
+        if target_path is None or not target_path.exists():
+            missing_reason = f"Target file not found or outside repository: {rel_file or '<empty>'}"
+            logger.warning(f"Skipping {btype} issue at {rel_file}:{line_no}: {missing_reason}")
+            fixes_map[key] = {
+                "file": rel_file,
+                "bug_type": btype,
+                "line_number": line_no,
+                "commit_message": commit_msg,
+                "status": "Failed",
+                "fix": fix_action,
+                "expected_dashboard_output": expected_str,
+                "provider_used": None,
+                "skip_reason": missing_reason,
+                "llm_error": None,
+                "rollback_reason": None,
+                "failure_reason": missing_reason,
+            }
+            continue
 
         status_flag = "Failed"
+        provider_used: Optional[str] = None
+        skip_reason: Optional[str] = None
+        llm_error: Optional[str] = None
+        rollback_reason: Optional[str] = None
+        failure_reason: Optional[str] = None
 
         if btype == "LINTING" and rel_file in lint_fixed_files:
             status_flag = "Fixed"
+            provider_used = "ruff"
             new_fixes_count += 1
         elif openai_key or gemini_key:
+            pop_last_patch_diagnostics()
             edits, unified_diff = generate_llm_patches(
                 err, clone_path, openai_key=openai_key, gemini_key=gemini_key
             )
+            llm_diag = pop_last_patch_diagnostics()
+            provider_used = llm_diag.get("provider_used")
+            llm_error = _scrub(llm_diag.get("llm_error"))
+            skip_reason = _scrub(llm_diag.get("skip_reason"))
 
             # Snapshot candidate files before applying patch
             candidate_paths = [target_path]
@@ -294,12 +327,16 @@ def code_repair_agent(state: AgentState) -> Dict[str, Any]:
             if applied_ok and touched_paths:
                 syntax_ok, syntax_err = _validate_python_syntax(touched_paths)
                 if not syntax_ok:
-                    logger.warning(f"Rolling back patch due to syntax error: {syntax_err}")
+                    clean_syntax_err = _scrub(syntax_err) or "Python syntax check failed"
+                    logger.warning(f"Rolling back patch due to syntax error: {clean_syntax_err}")
                     _restore_snapshots(pre_snapshots)
                     status_flag = "Rejected (Syntax Regression)"
+                    rollback_reason = f"Syntax regression after patch: {clean_syntax_err}"
+                    failure_reason = rollback_reason
                 else:
                     # Regression test check when targeted test file & baseline are available
                     regressed = False
+                    after_failures: Optional[int] = None
                     if (
                         baseline_failures is not None
                         and sandbox_dir is not None
@@ -326,14 +363,30 @@ def code_repair_agent(state: AgentState) -> Dict[str, Any]:
                         logger.warning(f"Rolling back patch for {rel_file}:{line_no} (test regression)")
                         _restore_snapshots(pre_snapshots)
                         status_flag = "Rejected (Test Regression)"
+                        rollback_reason = (
+                            f"Test failures increased from {baseline_failures} to {after_failures}"
+                        )
+                        failure_reason = rollback_reason
                     else:
                         verified_modified_paths.update(touched_paths)
                         status_flag = "Fixed"
                         new_fixes_count += 1
-            elif apply_err:
-                logger.warning(f"Patch not applied for {rel_file}:{line_no}: {apply_err}")
+            elif edits or unified_diff:
+                clean_apply_err = _scrub(apply_err) or "Patch produced no modified files"
+                logger.warning(f"Patch not applied for {rel_file}:{line_no}: {clean_apply_err}")
+                failure_reason = clean_apply_err
+            else:
+                if not llm_error and not skip_reason:
+                    llm_error = "LLM returned empty or unparseable patch output"
+                failure_reason = llm_error or skip_reason
+                logger.warning(
+                    f"No patch generated for {rel_file}:{line_no} ({btype}): {failure_reason}"
+                )
+        else:
+            skip_reason = "No LLM API key provided (GEMINI_API_KEY and OPENAI_API_KEY missing)"
+            failure_reason = skip_reason
+            logger.warning(f"Skipping repair for {rel_file}:{line_no} ({btype}): {skip_reason}")
 
-        commit_msg = f"[AI-AGENT] Fix {btype} error in {rel_file} line {line_no}"
         fixes_map[key] = {
             "file": rel_file,
             "bug_type": btype,
@@ -342,6 +395,11 @@ def code_repair_agent(state: AgentState) -> Dict[str, Any]:
             "status": status_flag,
             "fix": fix_action,
             "expected_dashboard_output": expected_str,
+            "provider_used": provider_used,
+            "skip_reason": skip_reason,
+            "llm_error": llm_error,
+            "rollback_reason": rollback_reason,
+            "failure_reason": failure_reason,
         }
 
     # 3. Stage ONLY verified modified paths (never `git add .`)
@@ -366,13 +424,32 @@ def code_repair_agent(state: AgentState) -> Dict[str, Any]:
     else:
         logger.info("No verified modifications to commit in this iteration.")
 
+    all_fixes = list(fixes_map.values())
+    patch_diagnostics = [
+        {
+            "file": item.get("file"),
+            "line_number": item.get("line_number"),
+            "bug_type": item.get("bug_type"),
+            "status": item.get("status"),
+            "provider_used": item.get("provider_used"),
+            "skip_reason": item.get("skip_reason"),
+            "llm_error": item.get("llm_error"),
+            "rollback_reason": item.get("rollback_reason"),
+            "failure_reason": item.get("failure_reason"),
+        }
+        for item in all_fixes
+        if item.get("status") != "Fixed"
+    ]
+
     emit_event(
         "PATCH_APPLIED",
         state=state,
         iteration=iteration,
         fixes_count=new_fixes_count,
+        failed_count=len(patch_diagnostics),
+        diagnostics=patch_diagnostics[:10],
     )
 
     return {
-        "fixes_applied": list(fixes_map.values()),
+        "fixes_applied": all_fixes,
     }

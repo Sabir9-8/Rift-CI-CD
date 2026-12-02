@@ -12,11 +12,41 @@ import json
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from rift.events import sanitize_sensitive_data
+
 logger = logging.getLogger("rift.llm")
+_DIAG_LOCAL = threading.local()
+
+
+def _scrub_secret_text(text: str, *secrets: str) -> str:
+    """Redact any embedded tokens/keys from diagnostic error messages."""
+    return sanitize_sensitive_data(text, extra_secrets=[s for s in secrets if s])
+
+
+def _set_last_patch_diagnostics(
+    provider_used: Optional[str] = None,
+    llm_error: Optional[str] = None,
+    skip_reason: Optional[str] = None,
+    raw_response_preview: Optional[str] = None,
+) -> None:
+    _DIAG_LOCAL.last = {
+        "provider_used": provider_used,
+        "llm_error": llm_error,
+        "skip_reason": skip_reason,
+        "raw_response_preview": raw_response_preview,
+    }
+
+
+def pop_last_patch_diagnostics() -> Dict[str, Any]:
+    """Return and clear thread-local diagnostics from the most recent generate_llm_patches call."""
+    diag = getattr(_DIAG_LOCAL, "last", None)
+    _DIAG_LOCAL.last = None
+    return dict(diag) if isinstance(diag, dict) else {}
 
 
 @dataclass
@@ -196,25 +226,36 @@ def parse_patch_response(raw_text: str) -> Tuple[List[PatchEdit], Optional[str]]
 
 def _call_google_genai(prompt: str, api_key: str, model_names: List[str]) -> Optional[str]:
     """Invoke active `google-genai` SDK cleanly (AI Studio AIza... and Vertex Express AQ....)."""
+    _DIAG_LOCAL.gemini_model = None
+    _DIAG_LOCAL.gemini_error = None
     genai = importlib.import_module("google.genai")
 
     if api_key.startswith("AQ."):
         client = genai.Client(vertexai=True, api_key=api_key)
     else:
         client = genai.Client(api_key=api_key)
+
+    model_errors: List[str] = []
     for model_name in model_names:
         try:
             resp = client.models.generate_content(model=model_name, contents=prompt)
             text = getattr(resp, "text", None)
             if text and text.strip():
+                _DIAG_LOCAL.gemini_model = model_name
+                _DIAG_LOCAL.gemini_error = None
                 return str(text)
+            model_errors.append(f"{model_name}: empty response")
         except Exception as exc:
-            logger.warning(f"Gemini model {model_name} call failed: {exc}")
+            scrubbed = _scrub_secret_text(str(exc), api_key)
+            logger.warning(f"Gemini model {model_name} call failed: {scrubbed}")
+            model_errors.append(f"{model_name}: {scrubbed}")
+    _DIAG_LOCAL.gemini_error = "; ".join(model_errors) if model_errors else "Gemini returned empty response"
     return None
 
 
 def _call_openai(prompt: str, api_key: str, model_name: str = "gpt-4o-mini") -> Optional[str]:
     """Invoke OpenAI v1+ SDK cleanly."""
+    _DIAG_LOCAL.openai_error = None
     openai_mod = importlib.import_module("openai")
     client = openai_mod.OpenAI(api_key=api_key)
     resp = client.chat.completions.create(
@@ -228,9 +269,14 @@ def _call_openai(prompt: str, api_key: str, model_name: str = "gpt-4o-mini") -> 
     )
     choices = getattr(resp, "choices", None) or []
     if not choices:
+        _DIAG_LOCAL.openai_error = f"{model_name}: no completion choices returned"
         return None
     message = getattr(choices[0], "message", None)
-    return getattr(message, "content", None)
+    content = getattr(message, "content", None)
+    if not content or not str(content).strip():
+        _DIAG_LOCAL.openai_error = f"{model_name}: empty response content"
+        return None
+    return str(content)
 
 
 def generate_llm_patches(
@@ -240,30 +286,81 @@ def generate_llm_patches(
     gemini_key: str = "",
 ) -> Tuple[List[PatchEdit], Optional[str]]:
     """Generate multi-file structured edits or unified diff from active Gemini or OpenAI SDK."""
+    _DIAG_LOCAL.last = None
+    _DIAG_LOCAL.gemini_model = None
+    _DIAG_LOCAL.gemini_error = None
+    _DIAG_LOCAL.openai_error = None
+
     active_gemini = (gemini_key or os.environ.get("GEMINI_API_KEY", "")).strip()
     active_openai = (openai_key or os.environ.get("OPENAI_API_KEY", "")).strip()
     if not active_gemini and not active_openai:
+        _set_last_patch_diagnostics(
+            skip_reason="No LLM API key provided (GEMINI_API_KEY and OPENAI_API_KEY missing)"
+        )
         return [], None
 
     context = collect_multi_file_context(repo_root, error)
     prompt = _build_repair_prompt(error, context)
 
     raw_response: Optional[str] = None
+    provider_used: Optional[str] = None
+    provider_errors: List[str] = []
+
     if active_gemini:
         try:
             raw_response = _call_google_genai(
                 prompt, active_gemini, ["gemini-2.5-flash", "gemini-2.5-pro"]
             )
+            if raw_response and raw_response.strip():
+                used_model = getattr(_DIAG_LOCAL, "gemini_model", None)
+                provider_used = f"gemini:{used_model}" if used_model else "gemini"
+            else:
+                raw_response = None
+                gem_err = getattr(_DIAG_LOCAL, "gemini_error", None) or "returned empty response"
+                provider_errors.append(f"gemini: {_scrub_secret_text(gem_err, active_gemini, active_openai)}")
         except Exception as exc:
-            logger.warning(f"google-genai SDK initialization failed: {exc}")
+            err_msg = _scrub_secret_text(str(exc), active_gemini, active_openai)
+            logger.warning(f"google-genai SDK initialization failed: {err_msg}")
+            provider_errors.append(f"gemini: {err_msg}")
 
     if not raw_response and active_openai:
         try:
             raw_response = _call_openai(prompt, active_openai)
+            if raw_response and raw_response.strip():
+                provider_used = "openai:gpt-4o-mini"
+            else:
+                raw_response = None
+                oa_err = getattr(_DIAG_LOCAL, "openai_error", None) or "returned empty response"
+                provider_errors.append(f"openai: {_scrub_secret_text(oa_err, active_gemini, active_openai)}")
         except Exception as exc:
-            logger.warning(f"OpenAI patch request failed: {exc}")
+            err_msg = _scrub_secret_text(str(exc), active_gemini, active_openai)
+            logger.warning(f"OpenAI patch request failed: {err_msg}")
+            provider_errors.append(f"openai: {err_msg}")
 
     if not raw_response:
+        combined_err = " | ".join(provider_errors) if provider_errors else "LLM returned empty response"
+        _set_last_patch_diagnostics(
+            provider_used=provider_used,
+            llm_error=combined_err,
+        )
         return [], None
 
-    return parse_patch_response(raw_response)
+    edits, unified_diff = parse_patch_response(raw_response)
+    if not edits and not unified_diff:
+        preview = _scrub_secret_text(
+            raw_response.strip().replace("\n", " ")[:200],
+            active_gemini,
+            active_openai,
+        )
+        _set_last_patch_diagnostics(
+            provider_used=provider_used,
+            llm_error=(
+                f"Unparseable response from {provider_used or 'LLM'} "
+                "(expected JSON search/replace edits or unified diff)"
+            ),
+            raw_response_preview=preview,
+        )
+    else:
+        _set_last_patch_diagnostics(provider_used=provider_used)
+
+    return edits, unified_diff

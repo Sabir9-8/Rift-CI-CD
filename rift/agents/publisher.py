@@ -221,6 +221,21 @@ def git_publish_agent(state: AgentState) -> Dict[str, Any]:
         else len(state.get("detected_errors", []))
     )
 
+    diagnostic_summary: List[str] = []
+    for fix_item in fixes_applied:
+        if fix_item.get("status") == "Fixed":
+            continue
+        reason = (
+            fix_item.get("failure_reason")
+            or fix_item.get("llm_error")
+            or fix_item.get("rollback_reason")
+            or fix_item.get("skip_reason")
+        )
+        if reason:
+            clean_reason = sanitize_sensitive_data(str(reason), token=token)
+            if clean_reason not in diagnostic_summary:
+                diagnostic_summary.append(clean_reason)
+
     results_payload = {
         "run_id": state.get("run_id"),
         "success": ci_cd_passed,
@@ -247,6 +262,7 @@ def git_publish_agent(state: AgentState) -> Dict[str, Any]:
         "pr_url": pr_url,
         "ci_cd_timeline": history,
         "fixes": fixes_applied,
+        "diagnostic_summary": diagnostic_summary,
     }
 
     artifacts_dir = state.get("artifacts_dir")

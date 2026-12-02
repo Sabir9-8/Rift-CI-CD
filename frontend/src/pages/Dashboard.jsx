@@ -229,10 +229,20 @@ const FixesTable = ({ errors }) => {
           <tbody>
             {errors.map((err, idx) => {
               const type = (err.bug_type || 'LOGIC').toUpperCase()
-              const fixed = err.status === 'Fixed' || err.status === 'APPLIED' || err.status !== 'Failed'
+              const isFixed = err.status === 'Fixed' || err.status === 'APPLIED'
+              const isRejected = typeof err.status === 'string' && err.status.startsWith('Rejected')
+              const statusLabel = isFixed ? 'Fixed' : (err.status || 'Failed')
+              const statusColor = isFixed ? '#22c55e' : isRejected ? '#fbbf24' : '#f85149'
               const lineNo = err.line || err.line_number || '—'
               const commit = err.commit_message || `[AI-AGENT] Fix ${type} in ${err.file}:${lineNo}`
               const exactMatch = err.expected_dashboard_output || `${type} error in ${err.file} line ${lineNo} → Fix: ${err.fix || 'resolve error'}`
+              const reason =
+                err.failure_reason ||
+                err.llm_error ||
+                err.rollback_reason ||
+                err.skip_reason ||
+                null
+              const provider = err.provider_used || null
 
               return (
                 <React.Fragment key={idx}>
@@ -269,16 +279,29 @@ const FixesTable = ({ errors }) => {
                       <span style={{
                         display: 'inline-flex', alignItems: 'center', gap: 5,
                         fontWeight: 700, fontSize: '0.78rem',
-                        color: fixed ? '#22c55e' : '#f85149'
+                        color: statusColor,
+                        whiteSpace: 'nowrap'
                       }}>
-                        {fixed ? <CheckCircle size={13} /> : <XCircle size={13} />}
-                        {fixed ? 'Fixed' : 'Failed'}
+                        {isFixed ? <CheckCircle size={13} /> : isRejected ? <AlertCircle size={13} /> : <XCircle size={13} />}
+                        {statusLabel}
                       </span>
                     </td>
                   </tr>
                   <tr style={{ background: 'rgba(0,0,0,0.22)', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
                     <td colSpan={5} style={{ padding: '6px 14px', fontSize: '0.72rem', color: '#58a6ff', fontFamily: 'monospace' }}>
-                      <span style={{ color: '#8b949e' }}>↳ Output Match: </span>{exactMatch}
+                      <div>
+                        <span style={{ color: '#8b949e' }}>↳ Output Match: </span>{exactMatch}
+                        {provider && (
+                          <span style={{ color: '#8b949e', marginLeft: 8 }}>
+                            [provider: {provider}]
+                          </span>
+                        )}
+                      </div>
+                      {!isFixed && reason && (
+                        <div style={{ marginTop: 4, color: statusColor, wordBreak: 'break-word' }}>
+                          <span style={{ color: '#8b949e' }}>↳ Why Not Fixed: </span>{reason}
+                        </div>
+                      )}
                     </td>
                   </tr>
                 </React.Fragment>
@@ -713,6 +736,32 @@ const Dashboard = () => {
 
                 {/* ② Score Breakdown */}
                 <ScorePanel results={results} startTime={startTime} endTime={endTime} />
+
+                {/* Diagnostic summary for unresolved/0-fix runs */}
+                {!cicdPassed && (results?.diagnosticSummary?.length > 0 || results?.errorMessage) && (
+                  <div style={{
+                    background: 'rgba(248, 81, 73, 0.08)',
+                    border: '1px solid rgba(248, 81, 73, 0.35)',
+                    borderRadius: 12,
+                    padding: '0.9rem 1.1rem',
+                    marginBottom: '1.25rem',
+                    fontSize: '0.8rem',
+                    color: '#fca5a5',
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, marginBottom: 6, color: '#f85149' }}>
+                      <AlertCircle size={15} />
+                      Repair Diagnostics
+                    </div>
+                    {(results?.diagnosticSummary?.length > 0
+                      ? results.diagnosticSummary
+                      : [results.errorMessage]
+                    ).map((msg, i) => (
+                      <div key={i} style={{ fontFamily: 'monospace', fontSize: '0.74rem', marginTop: i > 0 ? 4 : 0, wordBreak: 'break-word' }}>
+                        • {msg}
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 {/* ③ Fixes Table */}
                 <FixesTable errors={errors} />
