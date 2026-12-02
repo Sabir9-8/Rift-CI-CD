@@ -221,6 +221,7 @@ def code_repair_agent(state: AgentState) -> Dict[str, Any]:
 
     openai_key = state.get("openai_key") or os.environ.get("OPENAI_API_KEY", "")
     gemini_key = state.get("gemini_key") or os.environ.get("GEMINI_API_KEY", "")
+    groq_key = state.get("groq_key") or os.environ.get("GROQ_API_KEY", "")
 
     fixes_map: Dict[str, Dict[str, Any]] = {}
     for existing in state.get("fixes_applied", []):
@@ -259,7 +260,7 @@ def code_repair_agent(state: AgentState) -> Dict[str, Any]:
         def _scrub(text: Optional[str]) -> Optional[str]:
             if not text:
                 return None
-            return sanitize_sensitive_data(text, extra_secrets=[openai_key, gemini_key])
+            return sanitize_sensitive_data(text, extra_secrets=[openai_key, gemini_key, groq_key])
 
         target_path = _safe_repo_target(clone_path, rel_file)
         if target_path is None or not target_path.exists():
@@ -292,11 +293,15 @@ def code_repair_agent(state: AgentState) -> Dict[str, Any]:
             status_flag = "Fixed"
             provider_used = "ruff"
             new_fixes_count += 1
-        elif openai_key or gemini_key:
+        elif openai_key or gemini_key or groq_key:
             pop_last_patch_diagnostics()
-            edits, unified_diff = generate_llm_patches(
-                err, clone_path, openai_key=openai_key, gemini_key=gemini_key
-            )
+            llm_kwargs: Dict[str, Any] = {
+                "openai_key": openai_key,
+                "gemini_key": gemini_key,
+            }
+            if groq_key:
+                llm_kwargs["groq_key"] = groq_key
+            edits, unified_diff = generate_llm_patches(err, clone_path, **llm_kwargs)
             llm_diag = pop_last_patch_diagnostics()
             provider_used = llm_diag.get("provider_used")
             llm_error = _scrub(llm_diag.get("llm_error"))
@@ -383,7 +388,7 @@ def code_repair_agent(state: AgentState) -> Dict[str, Any]:
                     f"No patch generated for {rel_file}:{line_no} ({btype}): {failure_reason}"
                 )
         else:
-            skip_reason = "No LLM API key provided (GEMINI_API_KEY and OPENAI_API_KEY missing)"
+            skip_reason = "No LLM API key provided (GEMINI_API_KEY, GROQ_API_KEY, and OPENAI_API_KEY missing)"
             failure_reason = skip_reason
             logger.warning(f"Skipping repair for {rel_file}:{line_no} ({btype}): {skip_reason}")
 

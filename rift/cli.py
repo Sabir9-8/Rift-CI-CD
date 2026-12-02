@@ -74,6 +74,7 @@ def build_initial_state(payload: Dict[str, Any], cfg: RiftConfig) -> Dict[str, A
     token = payload.get("token") or cfg.github_token or ""
     openai_key = payload.get("openaiKey") or payload.get("openai_api_key") or cfg.openai_api_key or ""
     gemini_key = payload.get("geminiKey") or payload.get("gemini_api_key") or cfg.gemini_api_key or ""
+    groq_key = payload.get("groqKey") or payload.get("groq_api_key") or cfg.groq_api_key or ""
     retry_limit = int(payload.get("retryLimit") or payload.get("retry_limit") or cfg.max_fixes or 5)
 
     sandbox_driver = payload.get("sandboxDriver") or payload.get("sandbox_driver") or cfg.sandbox_driver
@@ -103,6 +104,7 @@ def build_initial_state(payload: Dict[str, Any], cfg: RiftConfig) -> Dict[str, A
         "token": token,
         "openai_key": openai_key,
         "gemini_key": gemini_key,
+        "groq_key": groq_key,
         "clone_path": "",
         "max_iterations": retry_limit,
         "current_iteration": 0,
@@ -142,6 +144,7 @@ def main():
     token = initial_state["token"]
     openai_key = initial_state["openai_key"]
     gemini_key = initial_state["gemini_key"]
+    groq_key = initial_state["groq_key"]
     retry_limit = initial_state["max_iterations"]
     sandbox_dir = Path(initial_state["sandbox_dir"])
 
@@ -200,17 +203,17 @@ def main():
         sanitized_json = sanitize_sensitive_data(
             json.dumps(result),
             token=token,
-            extra_secrets=[openai_key, gemini_key],
+            extra_secrets=[openai_key, gemini_key, groq_key],
         )
         print(f"RESULT:{sanitized_json}", flush=True)
 
     except Exception as e:
         tb = traceback.format_exc()
         sanitized_error = sanitize_sensitive_data(
-            str(e), token=token, extra_secrets=[openai_key, gemini_key]
+            str(e), token=token, extra_secrets=[openai_key, gemini_key, groq_key]
         )
         sanitized_tb = sanitize_sensitive_data(
-            tb, token=token, extra_secrets=[openai_key, gemini_key]
+            tb, token=token, extra_secrets=[openai_key, gemini_key, groq_key]
         )
         logger.error(f"Agent execution failed: {sanitized_error}\n{sanitized_tb}")
         print(f"ERROR:{sanitized_error}", flush=True)

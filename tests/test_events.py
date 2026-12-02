@@ -9,6 +9,7 @@ def test_emit_event_redacts_secrets_and_formats_json(capsys):
         "token": "ghp_superSecretEventToken1234567890",
         "openai_key": "sk-superSecretOpenAiKey1234567890",
         "gemini_key": "AIzaSySuperSecretGeminiKey1234567890",
+        "groq_key": "gsk_superSecretGroqKey1234567890",
     }
 
     emitted = emit_event(
@@ -17,7 +18,7 @@ def test_emit_event_redacts_secrets_and_formats_json(capsys):
         stage="analyze_repo",
         detail=(
             "cloned https://ghp_superSecretEventToken1234567890@github.com/o/r "
-            "with sk-superSecretOpenAiKey1234567890 and AQ.Ab8RN6DummyVertexKey1234567890"
+            "with sk-superSecretOpenAiKey1234567890, gsk_superSecretGroqKey1234567890, and AQ.Ab8RN6DummyVertexKey1234567890"
         ),
     )
 
@@ -29,5 +30,6 @@ def test_emit_event_redacts_secrets_and_formats_json(capsys):
     assert parsed == emitted
     assert "ghp_superSecretEventToken1234567890" not in out
     assert "sk-superSecretOpenAiKey1234567890" not in out
+    assert "gsk_superSecretGroqKey1234567890" not in out
     assert "AQ.Ab8RN6DummyVertexKey1234567890" not in out
     assert "https://***@github.com/o/r" in out

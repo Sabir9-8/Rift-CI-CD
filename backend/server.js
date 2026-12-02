@@ -190,6 +190,7 @@ export function createApp(options = {}) {
         token,
         openaiKey,
         geminiKey,
+        groqKey,
       } = validation.data
 
       const runId = crypto.randomUUID()
@@ -208,8 +209,8 @@ export function createApp(options = {}) {
       })
 
       // Keep user-submitted credentials purely in volatile memory (never persisted to SQLite/Redis)
-      if (token || openaiKey || geminiKey) {
-        secretVault.set(runId, { token, openaiKey, geminiKey })
+      if (token || openaiKey || geminiKey || groqKey) {
+        secretVault.set(runId, { token, openaiKey, geminiKey, groqKey })
       }
 
       await processor.emitAndPersist(runId, {

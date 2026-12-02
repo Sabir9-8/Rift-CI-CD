@@ -279,23 +279,74 @@ def _call_openai(prompt: str, api_key: str, model_name: str = "gpt-4o-mini") -> 
     return str(content)
 
 
+def _call_groq(
+    prompt: str, api_key: str, model_names: Optional[List[str]] = None
+) -> Optional[str]:
+    """Invoke Groq's OpenAI-compatible inference API via the installed OpenAI v1+ SDK."""
+    _DIAG_LOCAL.groq_model = None
+    _DIAG_LOCAL.groq_error = None
+    openai_mod = importlib.import_module("openai")
+    client = openai_mod.OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1")
+
+    default_primary = os.environ.get("GROQ_MODEL", "").strip() or "llama-3.3-70b-versatile"
+    candidates = model_names or [default_primary, "llama-3.1-8b-instant"]
+    seen: List[str] = []
+    for candidate in candidates:
+        if candidate and candidate not in seen:
+            seen.append(candidate)
+
+    model_errors: List[str] = []
+    for model_name in seen:
+        try:
+            resp = client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": "Return valid JSON search/replace edits only."},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=1500,
+                temperature=0.1,
+            )
+            choices = getattr(resp, "choices", None) or []
+            if not choices:
+                model_errors.append(f"{model_name}: no completion choices returned")
+                continue
+            message = getattr(choices[0], "message", None)
+            content = getattr(message, "content", None)
+            if content and str(content).strip():
+                _DIAG_LOCAL.groq_model = model_name
+                _DIAG_LOCAL.groq_error = None
+                return str(content)
+            model_errors.append(f"{model_name}: empty response content")
+        except Exception as exc:
+            scrubbed = _scrub_secret_text(str(exc), api_key)
+            logger.warning(f"Groq model {model_name} call failed: {scrubbed}")
+            model_errors.append(f"{model_name}: {scrubbed}")
+    _DIAG_LOCAL.groq_error = "; ".join(model_errors) if model_errors else "Groq returned empty response"
+    return None
+
+
 def generate_llm_patches(
     error: Dict[str, Any],
     repo_root: Path,
     openai_key: str = "",
     gemini_key: str = "",
+    groq_key: str = "",
 ) -> Tuple[List[PatchEdit], Optional[str]]:
-    """Generate multi-file structured edits or unified diff from active Gemini or OpenAI SDK."""
+    """Generate multi-file structured edits or unified diff from Gemini, Groq, or OpenAI."""
     _DIAG_LOCAL.last = None
     _DIAG_LOCAL.gemini_model = None
     _DIAG_LOCAL.gemini_error = None
+    _DIAG_LOCAL.groq_model = None
+    _DIAG_LOCAL.groq_error = None
     _DIAG_LOCAL.openai_error = None
 
     active_gemini = (gemini_key or os.environ.get("GEMINI_API_KEY", "")).strip()
+    active_groq = (groq_key or os.environ.get("GROQ_API_KEY", "")).strip()
     active_openai = (openai_key or os.environ.get("OPENAI_API_KEY", "")).strip()
-    if not active_gemini and not active_openai:
+    if not active_gemini and not active_groq and not active_openai:
         _set_last_patch_diagnostics(
-            skip_reason="No LLM API key provided (GEMINI_API_KEY and OPENAI_API_KEY missing)"
+            skip_reason="No LLM API key provided (GEMINI_API_KEY, GROQ_API_KEY, and OPENAI_API_KEY missing)"
         )
         return [], None
 
@@ -317,11 +368,30 @@ def generate_llm_patches(
             else:
                 raw_response = None
                 gem_err = getattr(_DIAG_LOCAL, "gemini_error", None) or "returned empty response"
-                provider_errors.append(f"gemini: {_scrub_secret_text(gem_err, active_gemini, active_openai)}")
+                provider_errors.append(
+                    f"gemini: {_scrub_secret_text(gem_err, active_gemini, active_groq, active_openai)}"
+                )
         except Exception as exc:
-            err_msg = _scrub_secret_text(str(exc), active_gemini, active_openai)
+            err_msg = _scrub_secret_text(str(exc), active_gemini, active_groq, active_openai)
             logger.warning(f"google-genai SDK initialization failed: {err_msg}")
             provider_errors.append(f"gemini: {err_msg}")
+
+    if not raw_response and active_groq:
+        try:
+            raw_response = _call_groq(prompt, active_groq)
+            if raw_response and raw_response.strip():
+                used_groq_model = getattr(_DIAG_LOCAL, "groq_model", None)
+                provider_used = f"groq:{used_groq_model}" if used_groq_model else "groq"
+            else:
+                raw_response = None
+                grq_err = getattr(_DIAG_LOCAL, "groq_error", None) or "returned empty response"
+                provider_errors.append(
+                    f"groq: {_scrub_secret_text(grq_err, active_gemini, active_groq, active_openai)}"
+                )
+        except Exception as exc:
+            err_msg = _scrub_secret_text(str(exc), active_gemini, active_groq, active_openai)
+            logger.warning(f"Groq patch request failed: {err_msg}")
+            provider_errors.append(f"groq: {err_msg}")
 
     if not raw_response and active_openai:
         try:
@@ -331,9 +401,11 @@ def generate_llm_patches(
             else:
                 raw_response = None
                 oa_err = getattr(_DIAG_LOCAL, "openai_error", None) or "returned empty response"
-                provider_errors.append(f"openai: {_scrub_secret_text(oa_err, active_gemini, active_openai)}")
+                provider_errors.append(
+                    f"openai: {_scrub_secret_text(oa_err, active_gemini, active_groq, active_openai)}"
+                )
         except Exception as exc:
-            err_msg = _scrub_secret_text(str(exc), active_gemini, active_openai)
+            err_msg = _scrub_secret_text(str(exc), active_gemini, active_groq, active_openai)
             logger.warning(f"OpenAI patch request failed: {err_msg}")
             provider_errors.append(f"openai: {err_msg}")
 
@@ -350,6 +422,7 @@ def generate_llm_patches(
         preview = _scrub_secret_text(
             raw_response.strip().replace("\n", " ")[:200],
             active_gemini,
+            active_groq,
             active_openai,
         )
         _set_last_patch_diagnostics(

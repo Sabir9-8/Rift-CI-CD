@@ -431,3 +431,67 @@ def test_fixer_surfaces_zero_fix_diagnostics_and_scrubs_secrets(monkeypatch, tmp
     row_nm = res_nomatch["fixes_applied"][0]
     assert row_nm["provider_used"] == "openai:gpt-4o-mini"
     assert "Search block matched 0 times" in row_nm["failure_reason"]
+
+
+def test_call_groq_and_fixer_groq_only_repair(monkeypatch, tmp_path):
+    init_calls = []
+
+    class FakeCompletions:
+        def create(self, model, messages, max_tokens, temperature):
+            init_calls.append({"model": model})
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps([
+                                {
+                                    "file": "broken.py",
+                                    "search": "if x = 1:\n    pass",
+                                    "replace": "if x == 1:\n    pass",
+                                }
+                            ])
+                        )
+                    )
+                ]
+            )
+
+    class FakeOpenAIClient:
+        def __init__(self, **kwargs):
+            init_calls.append(kwargs)
+            self.chat = SimpleNamespace(completions=FakeCompletions())
+
+    monkeypatch.setattr("rift.llm.importlib.import_module", lambda name: SimpleNamespace(OpenAI=FakeOpenAIClient))
+
+    repo = tmp_path / "groq_repo"
+    repo.mkdir()
+    _init_git(repo)
+    (repo / "broken.py").write_text("if x = 1:\n    pass\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    state = {
+        "clone_path": str(repo),
+        "sandbox_dir": str(tmp_path / "sbx"),
+        "sandbox_driver": "local_venv",
+        "current_iteration": 1,
+        "openai_key": "",
+        "gemini_key": "",
+        "groq_key": "gsk_DummyGroqKey1234567890",
+        "detected_errors": [
+            {"file": "broken.py", "line": 1, "bug_type": "SYNTAX", "message": "SyntaxError: invalid syntax"}
+        ],
+        "fixes_applied": [],
+    }
+
+    res = code_repair_agent(state)
+    row = res["fixes_applied"][0]
+    assert row["status"] == "Fixed"
+    assert row["provider_used"] == "groq:llama-3.3-70b-versatile"
+    assert init_calls[0] == {
+        "api_key": "gsk_DummyGroqKey1234567890",
+        "base_url": "https://api.groq.com/openai/v1",
+    }
+    assert init_calls[1] == {"model": "llama-3.3-70b-versatile"}
+    assert "if x == 1:" in (repo / "broken.py").read_text(encoding="utf-8")

@@ -25,6 +25,7 @@ def sanitize_sensitive_data(
     sanitized = re.sub(r"ghp_[a-zA-Z0-9]{20,}", "ghp_***", sanitized)
     sanitized = re.sub(r"github_pat_[a-zA-Z0-9_]{20,}", "github_pat_***", sanitized)
     sanitized = re.sub(r"sk-[a-zA-Z0-9_-]{16,}", "sk-***", sanitized)
+    sanitized = re.sub(r"gsk_[a-zA-Z0-9_-]{16,}", "gsk_***", sanitized)
     sanitized = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "AIza***", sanitized)
     sanitized = re.sub(r"AQ\.[0-9A-Za-z._-]{20,}", "AQ.***", sanitized)
     return sanitized
@@ -50,6 +51,7 @@ def emit_event(
             str(state.get("token") or ""),
             str(state.get("openai_key") or ""),
             str(state.get("gemini_key") or ""),
+            str(state.get("groq_key") or ""),
         )
 
     serialized = sanitize_sensitive_data(json.dumps(payload), extra_secrets=secrets)

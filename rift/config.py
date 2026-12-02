@@ -26,7 +26,9 @@ class RiftConfig:
     # AI Provider Configuration
     openai_api_key: Optional[str] = None
     gemini_api_key: Optional[str] = None
+    groq_api_key: Optional[str] = None
     openai_model: str = "gpt-4o-mini"
+    groq_model: str = "llama-3.3-70b-versatile"
     openai_temperature: float = 0.1
     openai_max_tokens: int = 1024
 
@@ -65,7 +67,9 @@ class RiftConfig:
             leader_name=os.environ.get("LEADER_NAME", ""),
             openai_api_key=os.environ.get("OPENAI_API_KEY"),
             gemini_api_key=os.environ.get("GEMINI_API_KEY"),
+            groq_api_key=os.environ.get("GROQ_API_KEY"),
             openai_model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+            groq_model=os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
             runs_dir=os.environ.get("RIFT_RUNS_DIR", "/tmp/rift/runs"),
             clone_dir=os.environ.get("CLONE_DIR", "/tmp/repo_clone"),
             default_branch=os.environ.get("DEFAULT_BRANCH", "main"),

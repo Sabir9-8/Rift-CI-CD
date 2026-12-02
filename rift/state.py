@@ -26,6 +26,7 @@ class AgentState(TypedDict, total=False):
     token: str
     openai_key: str
     gemini_key: str
+    groq_key: str
     clone_path: str
     forked_repo_url: Optional[str]
     head_sha: Optional[str]

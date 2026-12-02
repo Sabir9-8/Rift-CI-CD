@@ -114,6 +114,7 @@ export function createAgentProcessor({
       token: runSecrets.token || jobData.token || env.GITHUB_TOKEN || '',
       openaiKey: runSecrets.openaiKey || jobData.openaiKey || env.OPENAI_API_KEY || '',
       geminiKey: runSecrets.geminiKey || jobData.geminiKey || env.GEMINI_API_KEY || '',
+      groqKey: runSecrets.groqKey || jobData.groqKey || env.GROQ_API_KEY || '',
       retryLimit,
       prPolicy,
       branchMode,

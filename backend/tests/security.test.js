@@ -57,6 +57,7 @@ describe('Phase 1 Express security & child env isolation', () => {
     GITHUB_TOKEN: 'ghp_host_secret_must_not_leak',
     OPENAI_API_KEY: 'sk-host_secret_must_not_leak',
     GEMINI_API_KEY: 'AIzaHostSecretMustNotLeak123456',
+    GROQ_API_KEY: 'gsk_host_secret_must_not_leak_123',
     REDIS_URL: '',
     SANDBOX_DRIVER: 'local_venv',
     PR_POLICY: 'strict',
@@ -235,6 +236,7 @@ describe('Phase 1 Express security & child env isolation', () => {
       'GITHUB_TOKEN',
       'OPENAI_API_KEY',
       'GEMINI_API_KEY',
+      'GROQ_API_KEY',
       'REDIS_URL',
     ]) {
       assert.equal(Object.hasOwn(envCheck, secretKey), false)
@@ -274,11 +276,13 @@ describe('Phase 1 Express security & child env isolation', () => {
     assert.equal(capturedSpawn.stdinPayload.prPolicy, 'strict')
     assert.equal(capturedSpawn.stdinPayload.branchMode, 'per_run')
     assert.equal(capturedSpawn.stdinPayload.sandboxDriver, 'local_venv')
+    assert.equal(capturedSpawn.stdinPayload.groqKey, testEnv.GROQ_API_KEY)
 
     assert.equal(Object.hasOwn(capturedSpawn.env, 'RIFT_API_KEY'), false)
     assert.equal(Object.hasOwn(capturedSpawn.env, 'GITHUB_TOKEN'), false)
     assert.equal(Object.hasOwn(capturedSpawn.env, 'OPENAI_API_KEY'), false)
     assert.equal(Object.hasOwn(capturedSpawn.env, 'GEMINI_API_KEY'), false)
+    assert.equal(Object.hasOwn(capturedSpawn.env, 'GROQ_API_KEY'), false)
     assert.equal(Object.hasOwn(capturedSpawn.env, 'REDIS_URL'), false)
   })
 })

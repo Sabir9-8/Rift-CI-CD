@@ -229,6 +229,7 @@ export function validateRunPayload(body, env = process.env) {
     ['token', body.token],
     ['openaiKey', body.openaiKey],
     ['geminiKey', body.geminiKey],
+    ['groqKey', body.groqKey],
   ]) {
     const secretCheck = validateOptionalSecret(val, field)
     if (!secretCheck.valid) {
@@ -249,6 +250,7 @@ export function validateRunPayload(body, env = process.env) {
       token: typeof body.token === 'string' ? body.token.trim() : '',
       openaiKey: typeof body.openaiKey === 'string' ? body.openaiKey.trim() : '',
       geminiKey: typeof body.geminiKey === 'string' ? body.geminiKey.trim() : '',
+      groqKey: typeof body.groqKey === 'string' ? body.groqKey.trim() : '',
     },
   }
 }
@@ -273,7 +275,7 @@ export function createRunRateLimiter(env = process.env) {
 
 /**
  * Build a minimal, secret-free environment dictionary for spawning the Python orchestrator.
- * Host secrets (RIFT_API_KEY, GITHUB_TOKEN, OPENAI_API_KEY, GEMINI_API_KEY, etc.) are omitted.
+ * Host secrets (RIFT_API_KEY, GITHUB_TOKEN, OPENAI_API_KEY, GEMINI_API_KEY, GROQ_API_KEY, etc.) are omitted.
  */
 export function buildChildSandboxEnv({ riftPath, env = process.env }) {
   const isWin = process.platform === 'win32'
