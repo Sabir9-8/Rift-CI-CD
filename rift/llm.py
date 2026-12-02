@@ -195,10 +195,13 @@ def parse_patch_response(raw_text: str) -> Tuple[List[PatchEdit], Optional[str]]
 
 
 def _call_google_genai(prompt: str, api_key: str, model_names: List[str]) -> Optional[str]:
-    """Invoke active `google-genai` SDK cleanly."""
+    """Invoke active `google-genai` SDK cleanly (AI Studio AIza... and Vertex Express AQ....)."""
     genai = importlib.import_module("google.genai")
 
-    client = genai.Client(api_key=api_key)
+    if api_key.startswith("AQ."):
+        client = genai.Client(vertexai=True, api_key=api_key)
+    else:
+        client = genai.Client(api_key=api_key)
     for model_name in model_names:
         try:
             resp = client.models.generate_content(model=model_name, contents=prompt)

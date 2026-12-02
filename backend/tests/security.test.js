@@ -207,6 +207,20 @@ describe('Phase 1 Express security & child env isolation', () => {
         res.headers.get('access-control-allow-origin'),
         'https://rift-ci-cd-backend.onrender.com'
       )
+
+      const preflight = await fetch(`http://127.0.0.1:${port}/api/runs`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://rift-ci-cd-backend.onrender.com',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Content-Type,Authorization',
+        },
+      })
+      assert.equal(preflight.status, 204)
+      assert.equal(
+        preflight.headers.get('access-control-allow-origin'),
+        'https://rift-ci-cd-backend.onrender.com'
+      )
     } finally {
       await new Promise((resolve) => srv.close(resolve))
       await renderApp.closeServices()

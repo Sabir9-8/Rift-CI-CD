@@ -26,6 +26,7 @@ def sanitize_sensitive_data(
     sanitized = re.sub(r"github_pat_[a-zA-Z0-9_]{20,}", "github_pat_***", sanitized)
     sanitized = re.sub(r"sk-[a-zA-Z0-9_-]{16,}", "sk-***", sanitized)
     sanitized = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "AIza***", sanitized)
+    sanitized = re.sub(r"AQ\.[0-9A-Za-z._-]{20,}", "AQ.***", sanitized)
     return sanitized
 
 

@@ -551,7 +551,7 @@ const Dashboard = () => {
                 value={config.geminiKey || config.openaiKey || ''}
                 onChange={e => {
                   const val = e.target.value
-                  if (val.startsWith('AIza')) {
+                  if (val.startsWith('AIza') || val.startsWith('AQ.')) {
                     updateConfig({ geminiKey: val, openaiKey: '' })
                   } else {
                     updateConfig({ openaiKey: val, geminiKey: '' })

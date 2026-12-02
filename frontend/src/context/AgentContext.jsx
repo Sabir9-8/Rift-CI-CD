@@ -399,7 +399,7 @@ const AgentProvider = ({ children }) => {
     return () => {
       active = false
     }
-  }, [applyFinalRun, buildHeaders, watchRun])
+  }, [applyFinalRun, buildHeaders, config.apiKey, watchRun])
 
   const runAgent = useCallback(async () => {
     if (!config.repoUrl || !config.teamName || !config.leaderName) {

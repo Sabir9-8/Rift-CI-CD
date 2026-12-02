@@ -7,8 +7,11 @@ from rift.agents.fixer import (
     apply_unified_diff,
     code_repair_agent,
 )
+from types import SimpleNamespace
+
 from rift.llm import (
     PatchEdit,
+    _call_google_genai,
     collect_multi_file_context,
     generate_llm_patches,
     parse_patch_response,
@@ -309,3 +312,25 @@ def test_parse_patch_response_preserves_dotfiles_and_handles_prose():
     assert diff is None
     assert edits[0].file == ".github/workflows/ci.yml"
     assert edits[1].file == "../escape.py"
+
+
+def test_call_google_genai_enables_vertexai_for_aq_keys(monkeypatch):
+    init_calls = []
+
+    class FakeModels:
+        def generate_content(self, model, contents):
+            return SimpleNamespace(text="ok")
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            init_calls.append(kwargs)
+            self.models = FakeModels()
+
+    fake_mod = SimpleNamespace(Client=FakeClient)
+    monkeypatch.setattr("rift.llm.importlib.import_module", lambda name: fake_mod)
+
+    assert _call_google_genai("hi", "AQ.DummyVertexKey1234567890", ["gemini-2.5-flash"]) == "ok"
+    assert init_calls[0] == {"vertexai": True, "api_key": "AQ.DummyVertexKey1234567890"}
+
+    assert _call_google_genai("hi", "AIzaDummyStudioKey1234567890", ["gemini-2.5-flash"]) == "ok"
+    assert init_calls[1] == {"api_key": "AIzaDummyStudioKey1234567890"}
