@@ -185,6 +185,34 @@ describe('Phase 1 Express security & child env isolation', () => {
     assert.equal(blockedRes.headers.get('access-control-allow-origin'), null)
   })
 
+  it('auto-allows RENDER_EXTERNAL_URL in production CORS allowlist', async () => {
+    const renderApp = createApp({
+      env: {
+        NODE_ENV: 'production',
+        RIFT_ALLOW_MEMORY_QUEUE_PROD: 'true',
+        RIFT_API_KEY: 'k',
+        RENDER_EXTERNAL_URL: 'https://rift-ci-cd-backend.onrender.com',
+      },
+      sqlitePath: ':memory:',
+    })
+    const srv = await new Promise((resolve) => {
+      const s = renderApp.listen(0, '127.0.0.1', () => resolve(s))
+    })
+    try {
+      const port = srv.address().port
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`, {
+        headers: { Origin: 'https://rift-ci-cd-backend.onrender.com' },
+      })
+      assert.equal(
+        res.headers.get('access-control-allow-origin'),
+        'https://rift-ci-cd-backend.onrender.com'
+      )
+    } finally {
+      await new Promise((resolve) => srv.close(resolve))
+      await renderApp.closeServices()
+    }
+  })
+
   it('omits host secrets from child sandboxEnv while forwarding payload via STDIN', async () => {
     for (const k of Object.keys(capturedSpawn)) delete capturedSpawn[k]
     const envCheck = buildChildSandboxEnv({ riftPath: '/app', env: testEnv })

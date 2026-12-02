@@ -2,9 +2,24 @@ import React, { useState, useCallback, useRef, useEffect } from 'react'
 import axios from 'axios'
 import { AgentContext } from './useAgent'
 
-// Empty baseURL uses Vite dev proxy (/api) in dev and same-origin in Docker;
-// Render Static Site passes VITE_API_URL at build time.
-const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')
+const DEFAULT_RENDER_BACKEND = 'https://rift-ci-cd-backend.onrender.com'
+
+function resolveApiBase() {
+  const configured = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '')
+  if (configured) return configured
+  if (typeof window !== 'undefined') {
+    const { hostname, origin } = window.location
+    if (hostname === 'localhost' || hostname === '127.0.0.1') {
+      return ''
+    }
+    if (origin === DEFAULT_RENDER_BACKEND) {
+      return ''
+    }
+  }
+  return import.meta.env.PROD ? DEFAULT_RENDER_BACKEND : ''
+}
+
+const API_BASE = resolveApiBase()
 
 const api = axios.create({
   baseURL: API_BASE,
@@ -125,6 +140,12 @@ const AgentProvider = ({ children }) => {
   const [endTime, setEndTime] = useState(null)
   const [branchName, setBranchName] = useState('')
   const [cicdRuns, setCicdRuns] = useState([])
+  const [backendStatus, setBackendStatus] = useState({
+    state: 'checking',
+    target: API_BASE || (typeof window !== 'undefined' ? window.location.origin : DEFAULT_RENDER_BACKEND),
+    details: null,
+  })
+  const [authRequired, setAuthRequired] = useState(false)
 
   const abortRef = useRef(null)
 
@@ -205,10 +226,13 @@ const AgentProvider = ({ children }) => {
       const res = await api.get('/api/runs?limit=20', {
         headers: buildHeaders(),
       })
+      setAuthRequired(false)
       const runs = res.data?.runs || []
       setHistory(runs.map(mapRunToHistoryItem))
-    } catch {
-      // Ignore unauthorized or offline errors silently until user connects
+    } catch (err) {
+      if (err.response?.status === 401) {
+        setAuthRequired(true)
+      }
     }
   }, [buildHeaders])
 
@@ -288,18 +312,64 @@ const AgentProvider = ({ children }) => {
     [applyFinalRun, buildHeaders, loadHistory]
   )
 
+  const checkBackendHealth = useCallback(async () => {
+    const target =
+      API_BASE || (typeof window !== 'undefined' ? window.location.origin : DEFAULT_RENDER_BACKEND)
+    try {
+      const res = await api.get('/api/health', {
+        validateStatus: (s) => s === 200 || s === 503,
+      })
+      const isOk = res.status === 200 && res.data?.status === 'ok'
+      setBackendStatus({
+        state: isOk ? 'connected' : 'degraded',
+        target,
+        details: res.data || null,
+      })
+    } catch {
+      setBackendStatus({
+        state: 'unreachable',
+        target,
+        details: null,
+      })
+    }
+  }, [])
+
   useEffect(() => {
     let active = true
     const headers = buildHeaders()
+    const target =
+      API_BASE || (typeof window !== 'undefined' ? window.location.origin : DEFAULT_RENDER_BACKEND)
+
+    api
+      .get('/api/health', { validateStatus: (s) => s === 200 || s === 503 })
+      .then((res) => {
+        if (!active) return
+        const isOk = res.status === 200 && res.data?.status === 'ok'
+        setBackendStatus({
+          state: isOk ? 'connected' : 'degraded',
+          target,
+          details: res.data || null,
+        })
+      })
+      .catch(() => {
+        if (!active) return
+        setBackendStatus({ state: 'unreachable', target, details: null })
+      })
 
     api
       .get('/api/runs?limit=20', { headers })
       .then((res) => {
         if (!active) return
+        setAuthRequired(false)
         const runs = res.data?.runs || []
         setHistory(runs.map(mapRunToHistoryItem))
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (!active) return
+        if (err.response?.status === 401) {
+          setAuthRequired(true)
+        }
+      })
 
     const pendingRunId = readStoredRunId()
     if (!pendingRunId) {
@@ -424,6 +494,9 @@ const AgentProvider = ({ children }) => {
     endTime,
     branchName,
     cicdRuns,
+    backendStatus,
+    authRequired,
+    checkBackendHealth,
     runAgent,
     cancelAgent,
     clearResults,

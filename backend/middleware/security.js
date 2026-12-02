@@ -25,14 +25,25 @@ export function timingSafeStringEqual(a, b) {
  * Parse comma-separated origins from ALLOWED_ORIGINS or fall back in dev.
  */
 export function getAllowedOrigins(env = process.env) {
+  const origins = []
   const raw = (env.ALLOWED_ORIGINS || '').trim()
   if (raw) {
-    return raw
-      .split(',')
-      .map((s) => s.trim().replace(/\/+$/, ''))
-      .filter(Boolean)
+    origins.push(
+      ...raw
+        .split(',')
+        .map((s) => s.trim().replace(/\/+$/, ''))
+        .filter(Boolean)
+    )
+  } else if (env.NODE_ENV !== 'production') {
+    origins.push(...DEFAULT_DEV_ORIGINS)
   }
-  return env.NODE_ENV === 'production' ? [] : DEFAULT_DEV_ORIGINS
+
+  const renderExternal = (env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '')
+  if (renderExternal) {
+    origins.push(renderExternal)
+  }
+
+  return Array.from(new Set(origins))
 }
 
 /**

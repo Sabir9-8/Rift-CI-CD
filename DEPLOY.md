@@ -23,12 +23,12 @@ Rift-CI-CD runs as a decoupled remediation service:
      - `SQLITE_PATH=/var/data/rift/rift.db`
      - `RIFT_RUNS_DIR=/tmp/rift/runs`
      - `WORKER_CONCURRENCY=2`
-     - `ALLOWED_ORIGINS=https://riftagent-frontend.onrender.com`
+     - `ALLOWED_ORIGINS=https://rift-ci-cd-backend.onrender.com,https://riftagent-frontend.onrender.com`
      - `RIFT_API_KEY` *(strong random Bearer token required for `/api/runs*`)*
      - `REDIS_URL` *(wired automatically from `riftagent-redis`)*
      - `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, `GEMINI_API_KEY`, `OPENAI_API_KEY` *(optional secrets via Render Environment)*
    - **`riftagent-frontend`** (Static Site with `/* -> /index.html` SPA rewrite for `/dashboard`):
-     - `VITE_API_URL=https://riftagent-backend.onrender.com`
+     - `VITE_API_URL=https://rift-ci-cd-backend.onrender.com`
 
 ---
 

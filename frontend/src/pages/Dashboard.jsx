@@ -397,7 +397,8 @@ const Dashboard = () => {
     history, error: agentError,
     runAgent, cancelAgent, clearResults,
     startTime, endTime,
-    branchName, cicdRuns
+    branchName, cicdRuns,
+    backendStatus, authRequired, checkBackendHealth
   } = useAgent()
 
   const getStatusBadge = () => {
@@ -420,6 +421,76 @@ const Dashboard = () => {
       <div className="dashboard-header">
         <h1>Agent Dashboard</h1>
         <p>Configure and run the AI agent to fix bugs in your repository</p>
+        {backendStatus && (
+          <div style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 10,
+            marginTop: '0.75rem',
+            padding: '6px 12px',
+            borderRadius: 999,
+            fontSize: '0.76rem',
+            background: 'rgba(255,255,255,0.04)',
+            border: `1px solid ${
+              backendStatus.state === 'connected'
+                ? 'rgba(34,197,94,0.4)'
+                : backendStatus.state === 'degraded'
+                  ? 'rgba(210,153,34,0.45)'
+                  : 'rgba(248,81,73,0.45)'
+            }`,
+            color: '#c9d1d9',
+            flexWrap: 'wrap',
+            justifyContent: 'center',
+          }}>
+            <span style={{
+              width: 8,
+              height: 8,
+              borderRadius: '50%',
+              background:
+                backendStatus.state === 'connected'
+                  ? '#22c55e'
+                  : backendStatus.state === 'degraded'
+                    ? '#d29922'
+                    : '#f85149',
+            }} />
+            <span>
+              Backend:{' '}
+              <strong style={{ color: '#e6edf3' }}>
+                {backendStatus.state === 'connected'
+                  ? 'Connected'
+                  : backendStatus.state === 'degraded'
+                    ? `Connected (${backendStatus.details?.redis === 'not_configured' ? 'Redis not configured' : 'degraded'})`
+                    : backendStatus.state === 'checking'
+                      ? 'Checking...'
+                      : 'Unreachable'}
+              </strong>
+            </span>
+            <span style={{ color: '#8b949e', fontFamily: 'monospace' }}>
+              {backendStatus.target}
+            </span>
+            {authRequired && (
+              <span style={{ color: '#fbbf24' }}>
+                • API Key Required
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={checkBackendHealth}
+              title="Re-check backend connection"
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: '#58a6ff',
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                padding: 0,
+              }}
+            >
+              <RefreshCw size={13} />
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="dashboard-grid">

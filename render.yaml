@@ -40,7 +40,7 @@ services:
       - key: WORKER_CONCURRENCY
         value: "2"
       - key: ALLOWED_ORIGINS
-        value: https://riftagent-frontend.onrender.com
+        value: https://rift-ci-cd-backend.onrender.com,https://riftagent-frontend.onrender.com
       - key: REDIS_URL
         fromService:
           type: keyvalue
@@ -68,4 +68,4 @@ services:
         destination: /index.html
     envVars:
       - key: VITE_API_URL
-        value: https://riftagent-backend.onrender.com
+        value: https://rift-ci-cd-backend.onrender.com

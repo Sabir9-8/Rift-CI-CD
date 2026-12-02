@@ -25,6 +25,7 @@ describe('Render deployment readiness & container wiring', () => {
     assert.match(renderYaml, /value:\s*per_run/)
     assert.match(renderYaml, /name:\s*riftagent-redis/)
     assert.match(renderYaml, /property:\s*connectionString/)
+    assert.match(renderYaml, /value:\s*https:\/\/rift-ci-cd-backend\.onrender\.com/)
     assert.match(renderYaml, /source:\s*\/\*/)
     assert.match(renderYaml, /destination:\s*\/index\.html/)
   })
